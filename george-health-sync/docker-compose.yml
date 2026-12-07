@@ -10,8 +10,9 @@ services:
     environment:
       APP_HOST: george-health-sync_server_1
       APP_PORT: 8787
-      # The setup page (token + QR) needs the Umbrel login; the API uses its own token so the phone can reach it.
-      PROXY_AUTH_WHITELIST: "/api/*"
+      # The setup page (token + QR) needs the Umbrel login; the API and /mcp use their own token so the phone and
+      # Claude can reach them.
+      PROXY_AUTH_WHITELIST: "/api/*,/mcp*"
 
   server:
     image: python:3.12.7-slim
@@ -28,8 +29,8 @@ services:
       HEALTHSYNC_SETUP_PAGE: "1"
       HEALTHSYNC_HOME_TZ: Europe/London
       HEALTHSYNC_PUBLIC_URL: http://umbrel.local:8787
-      HEALTHSYNC_CODE_URL: https://codeload.github.com/GCarterH/umbrel-apps/tar.gz/0b40a14eece5068e78b910dd12cbe15d3d9c1601
-      HEALTHSYNC_CODE_SHA256: fcbe043b8d7edc1cf15346b159cce02ba28e5b25f09c4ebe35cc6c576697a679
+      HEALTHSYNC_CODE_URL: https://codeload.github.com/GCarterH/umbrel-apps/tar.gz/cd0dbc1129d052189364fa0829d625d6cc293487
+      HEALTHSYNC_CODE_SHA256: 11d3c7a4be3442b8fd4cd576b4fb8eb094a9c9e03ca90ee7a23a18963f349bd7
     command:
       - python
       - -c

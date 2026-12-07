@@ -2,7 +2,7 @@ manifestVersion: 1
 id: george-health-sync
 category: files
 name: Health Sync
-version: "0.3.5"
+version: "0.3.6"
 tagline: Keep your Apple Health data on your Umbrel
 description: >-
   Receives Apple Health records from the Health Sync iPhone app and stores them in a SQLite
@@ -23,4 +23,4 @@ defaultUsername: ""
 defaultPassword: ""
 submitter: George Hay
 submission: ""
-releaseNotes: "The Food tab and Day view now show totals from foods logged in the app, even on days with no Dietary data in Apple Health."
+releaseNotes: "Claude can read your health data, and log food, weight, doses and training, through /mcp with the same token."
