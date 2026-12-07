@@ -1,5 +1,5 @@
 """HTTP API (spec 5.2). Run with:  uvicorn app.main:app --host 0.0.0.0 --port 8787"""
-import datetime as dt, hmac, html, json, logging, os, time
+import contextlib, datetime as dt, hmac, html, json, logging, os, time
 from urllib.parse import quote
 
 import segno
@@ -8,17 +8,27 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-from . import __version__, body, config, daily as D, dailycache, dayview, db, documents, doses, food, insights, rhythm, training, whoop, idindex, ingest, spool, timeutil as T, weighins
+from . import __version__, body, config, mcp_server, daily as D, dailycache, dayview, db, documents, doses, food, insights, rhythm, training, whoop, idindex, ingest, spool, timeutil as T, weighins
 
 log = logging.getLogger('healthsync')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-app = FastAPI(title='Health Sync', version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(GZipMiddleware, minimum_size=2048)
-
 STATE = {}
 
 
-@app.on_event('startup')
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    startup()
+    if MCP is None:
+        yield
+    else:
+        async with MCP.session_manager.run():   # the /mcp endpoint (mcp_server.py)
+            yield
+
+
+app = FastAPI(title='Health Sync', version=__version__, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=2048)
+
+
 def startup():
     db.init().close()   # first start after an upgrade counts the existing records once (can take a minute)
     spool.start()
@@ -171,6 +181,10 @@ PROFILE = 'HKCharacteristicTypeIdentifier'   # profile snapshot (sex, date of bi
 def get_profile(request: Request):
     """The latest value the phone sent for each profile characteristic, e.g. date of birth."""
     auth(request)
+    return profile_data()
+
+
+def profile_data():
     # A range on type (not LIKE) so SQLite uses the (type, start_utc) index instead of reading every row.
     rows = db.reader().execute('SELECT type, label, value, MAX(received_at) received FROM samples WHERE type >= ? AND type < ? '
                                'AND deleted_at IS NULL GROUP BY type', (PROFILE, PROFILE[:-1] + chr(ord(PROFILE[-1]) + 1))).fetchall()
@@ -695,6 +709,15 @@ def dashboard_checkin(week: str = None):
     return insights.checkin(db.reader(), dt.date.fromisoformat(_date(week, 'week')) if week else None)
 
 
+@app.get('/dashboard/baselines')
+def dashboard_baselines():
+    """Your usual range for each daily measure (same as /api/v1/baselines), behind the Umbrel login, so the
+    dashboard can lead with your readings against your normal, as the app's Today does."""
+    if not config.SETUP_PAGE:
+        raise HTTPException(404)
+    return insights.baselines(db.reader())
+
+
 @app.post('/dashboard/height')
 async def set_height(request: Request):
     """Set the height the dashboard uses ({"height_cm": 186}), or {"height_cm": null} to go back to Apple Health's.
@@ -773,3 +796,8 @@ def setup_rotate():
     STATE['token'] = config.rotate_token()
     log.warning('token rotated from the setup page')
     return RedirectResponse('/connect', status_code=303)
+
+
+# ---------------------------------------------------------------- MCP (for Claude), at /mcp with the same token
+MCP = mcp_server.mount(app, lambda: STATE['token'], status_data,
+                       lambda: dict(characteristics=profile_data(), about=about_you(db.reader())))
