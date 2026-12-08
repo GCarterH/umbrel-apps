@@ -1,6 +1,6 @@
 """HTTP API (spec 5.2). Run with:  uvicorn app.main:app --host 0.0.0.0 --port 8787"""
 import contextlib, datetime as dt, hmac, html, json, logging, os, time
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import segno
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -8,7 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-from . import __version__, body, config, mcp_server, daily as D, dailycache, dayview, db, documents, doses, food, insights, rhythm, training, whoop, idindex, ingest, plans, spool, timeutil as T, weighins
+from . import __version__, ai_tokens, body, config, mcp_server, daily as D, dailycache, dayview, db, documents, doses, food, insights, rhythm, training, whoop, idindex, ingest, plans, spool, timeutil as T, weighins
 from . import changes, fasts, readings, scans, settings
 from .plans import ROUTINES
 
@@ -1013,7 +1013,18 @@ button{{font:inherit;font-size:15px;font-weight:600;border:0;border-radius:999px
 <form method="post" action="/setup/rotate" style="margin-top:22px" onsubmit="return confirm('Make a new token? The phone stops syncing until you scan the new code.')">
 <button>Make a new token</button></form>
 <p class="muted">A new token stops the phone syncing until you scan the new code.</p>
+{_ai_section(url)}
 </main></body></html>""")
+
+
+def _ai_section(url):
+    """The "Connect your AI" part of /connect (static/connect-ai.html)."""
+    if MCP is None:
+        return '<p class="muted" style="margin-top:40px">Connecting an AI assistant (MCP) needs Python 3.10 or newer on this server.</p>'
+    with open(os.path.join(os.path.dirname(__file__), 'static', 'connect-ai.html')) as f:
+        part = f.read()
+    port = str(urlsplit(url).port or (443 if url.startswith('https') else 80))
+    return part.replace('__HOME_MCP__', json.dumps(url + '/mcp').replace('<', '\\u003c')).replace('__PORT__', port)
 
 
 @app.get('/icon.png', include_in_schema=False)
@@ -1028,6 +1039,63 @@ def setup_rotate():
     STATE['token'] = config.rotate_token()
     log.warning('token rotated from the setup page')
     return RedirectResponse('/connect', status_code=303)
+
+
+# ---------------------------------------------------------------- AI tokens, made on the setup page (ai_tokens.py)
+# Behind the same guard as /connect (on Umbrel, the Umbrel login). JSON bodies only and no cross-site requests, so
+# another web page can't make or revoke a token in the background.
+def _setup_only(request: Request, body=True):
+    if not config.SETUP_PAGE:
+        raise HTTPException(404)
+    if request.headers.get('sec-fetch-site', 'same-origin') not in ('same-origin', 'none'):
+        raise HTTPException(403, 'only from the setup page')
+    if body and not request.headers.get('content-type', '').startswith('application/json'):
+        raise HTTPException(415, 'expected JSON')
+
+
+@app.get('/setup/ai-tokens')
+def list_ai_tokens(request: Request):
+    _setup_only(request, body=False)
+    return dict(tokens=ai_tokens.listing(db.reader()), scopes=ai_tokens.SCOPES)
+
+
+@app.post('/setup/ai-tokens')
+async def make_ai_token(request: Request):
+    """{"name", "scope": "read"|"write"} -> the token, this once, with its details."""
+    _setup_only(request)
+    try:
+        b = await request.json()
+    except ValueError:
+        raise HTTPException(400, 'expected {"name", "scope"}')
+    if not isinstance(b, dict):
+        raise HTTPException(400, 'expected {"name", "scope"}')
+
+    def work():
+        with db.write_lock:
+            con = db.writer()
+            with con:
+                return ai_tokens.create(con, b.get('name'), b.get('scope'))
+    try:
+        row, token = await run_in_threadpool(work)
+    except ai_tokens.Bad as e:
+        raise HTTPException(400, str(e))
+    log.warning('AI token made from the setup page: %s (%s)', row['name'], row['scope'])
+    return dict(row, token=token)
+
+
+@app.post('/setup/ai-tokens/{token_id}/revoke')
+async def revoke_ai_token(token_id: str, request: Request):
+    _setup_only(request)
+
+    def work():
+        with db.write_lock:
+            con = db.writer()
+            with con:
+                return ai_tokens.revoke(con, token_id)
+    if not await run_in_threadpool(work):
+        raise HTTPException(404, 'no such token, or already revoked')
+    log.warning('AI token %s revoked from the setup page', token_id)
+    return dict(revoked=token_id)
 
 
 # ---------------------------------------------------------------- MCP (for Claude), at /mcp with the same token

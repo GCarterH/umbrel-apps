@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from fastapi.concurrency import run_in_threadpool
 
-from . import __version__, body, changes, dailycache, dayview, db, documents, doses, fasts, food, insights, plans, readings, rhythm, settings, timeutil as T, training, weighins, whoop
+from . import __version__, ai_tokens, body, changes, dailycache, dayview, db, documents, doses, fasts, food, insights, plans, readings, rhythm, settings, timeutil as T, training, training_week, weighins, whoop
 from .config import HOME_TZ
 from .ingest import Reject
 
@@ -243,10 +243,26 @@ def read_plans():
 
 
 def read_plan(plan_id):
-    p = plans.one(db.reader(), plan_id)
+    con = db.reader()
+    p = plans.one(con, plan_id)
     if not p:
+        if plan_id == 'current':
+            return dict(result=training_week.NO_PLAN)
         raise ValueError(f'no plan {plan_id!r}; workout_plans() lists them')
+    sch = training_week.schedule(p)
+    if plan_id == 'current':
+        p = dict(p, schedule=sch, this_week=training_week.summary(con, p) if sch else None)
     return p
+
+
+def write_move_day(from_date, to_date):
+    with db.write_lock:
+        con = db.writer()
+        with con:
+            plan = plans.one(con, 'current')
+            value = training_week.move(con, plan, from_date, to_date)
+            settings.put(con, 'week_changes', value, origin='agent')
+            return dict(result='moved', this_week=training_week.summary(con, plan))
 
 
 def read_document(document_id):
@@ -483,6 +499,9 @@ def _put_doc(docs, doc_id, body):
 
 def write_plan(name, days, notes=None, plan_id='current'):
     body = dict(name=name, days=[d if isinstance(d, dict) else d.model_dump() for d in days], notes=notes)
+    old = plans.one(db.reader(), plan_id)
+    if old:   # keep what Claude doesn't set, such as the app's schedule
+        body = dict({k: v for k, v in old['plan'].items() if k not in body}, **body)
     return _put_doc(plans.PLANS, plan_id, body)
 
 
@@ -719,8 +738,17 @@ def build(status_fn, profile_fn):
     @mcp.tool(annotations=ToolAnnotations(title='One workout plan', **READ))
     async def workout_plan(plan_id: str = 'current') -> dict:
         """One workout plan in full, as the app sent it (default the plan in use): each day with its exercises (sets
-        and reps) and any cardio, plus notes. training_sessions shows what was actually lifted."""
+        and reps) and any cardio, plus notes. For the plan in use, also its schedule (training weekdays, 1 = Sunday,
+        session minutes, next day) and this_week: the dates he trains this week after any moves, and whether it's a
+        lighter week. training_sessions shows what was actually lifted."""
         return await run_in_threadpool(read_plan, plan_id)
+
+    @mcp.tool(annotations=ToolAnnotations(title='Move a training day', **WRITE))
+    async def move_training_day(from_date: str, to_date: str) -> dict:
+        """WRITES to the database: moves one of this week's training days (Monday to Sunday) to another day of this
+        week, e.g. from_date 2026-12-09 to_date 2026-12-10. Refused if from_date isn't a training day, to_date already
+        is one, or either is outside this week. The app shows the move when it syncs. Confirm with George first."""
+        return await run_in_threadpool(write_move_day, from_date, to_date)
 
     @mcp.tool(annotations=ToolAnnotations(title='One document', **READ))
     async def document(document_id: str) -> dict:
@@ -776,22 +804,60 @@ def build(status_fn, profile_fn):
 
 
 class _Guard:
-    """Checks the bearer token, then hands the request to the MCP app."""
-    def __init__(self, inner, token_fn):
-        self.inner, self.token_fn = inner, token_fn
+    """Checks the bearer token, then hands the request to the MCP app. The phone's token and AI tokens with the write
+    scope may call every tool; a read-scope AI token (ai_tokens.py) gets a JSON-RPC error for any tool that writes."""
+    def __init__(self, inner, token_fn, writes_fn):
+        self.inner, self.token_fn, self.writes_fn = inner, token_fn, writes_fn
+
+    @staticmethod
+    async def _reply(send, status, body, headers=()):
+        await send({'type': 'http.response.start', 'status': status, 'headers': [
+            (b'content-type', b'application/json'), (b'content-length', str(len(body)).encode())] + list(headers)})
+        await send({'type': 'http.response.body', 'body': body})
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] == 'http':
-            h = dict(scope['headers']).get(b'authorization', b'').decode('latin-1')
-            scheme, _, given = h.partition(' ')
-            if scheme.lower() != 'bearer' or not given or not hmac.compare_digest(given.strip().encode(), self.token_fn().encode()):
-                body = b'{"detail":"missing or wrong token"}'
-                await send({'type': 'http.response.start', 'status': 401, 'headers': [
-                    (b'content-type', b'application/json'), (b'content-length', str(len(body)).encode()),
-                    (b'www-authenticate', b'Bearer')]})
-                await send({'type': 'http.response.body', 'body': body})
+        if scope['type'] != 'http':
+            return await self.inner(scope, receive, send)
+        h = dict(scope['headers']).get(b'authorization', b'').decode('latin-1')
+        scheme, _, given = h.partition(' ')
+        given = given.strip() if scheme.lower() == 'bearer' else ''
+        if given and hmac.compare_digest(given.encode(), self.token_fn().encode()):
+            return await self.inner(scope, receive, send)
+        found = ai_tokens.check(given) if given else None
+        if not found:
+            return await self._reply(send, 401, b'{"detail":"missing or wrong token"}', [(b'www-authenticate', b'Bearer')])
+        if found[1] == 'write':
+            return await self.inner(scope, receive, send)
+        # Read only: look at the JSON-RPC body before passing it on.
+        chunks, more = [], True
+        while more:
+            m = await receive()
+            if m['type'] == 'http.disconnect':
                 return
-        await self.inner(scope, receive, send)
+            chunks.append(m.get('body', b''))
+            more = m.get('more_body', False)
+        body = b''.join(chunks)
+        try:
+            msg = json.loads(body) if body else None
+        except ValueError:
+            msg = None
+        calls = msg if isinstance(msg, list) else [msg]
+        writes = self.writes_fn()
+        for c in calls:
+            if isinstance(c, dict) and c.get('method') == 'tools/call' and (c.get('params') or {}).get('name') in writes:
+                err = dict(jsonrpc='2.0', id=c.get('id'), error=dict(code=-32001, message=(
+                    f"This token is read only, so {c['params']['name']} can't run. Make a read-and-write token on the "
+                    "server's Connect page to let this assistant change entries.")))
+                return await self._reply(send, 200, json.dumps(err, separators=(',', ':')).encode())
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {'type': 'http.request', 'body': body, 'more_body': False}
+            return await receive()
+        await self.inner(scope, replay, send)
 
 
 def mount(app, token_fn, status_fn, profile_fn):
@@ -802,7 +868,14 @@ def mount(app, token_fn, status_fn, profile_fn):
         return None
     from starlette.routing import Route
     mcp = build(status_fn, profile_fn)
-    app.router.routes.append(Route('/mcp', endpoint=_Guard(mcp.streamable_http_app(), token_fn)))
+    writes = []
+
+    def write_names():
+        if not writes:
+            writes.extend(t.name for t in mcp._tool_manager.list_tools()
+                          if not (t.annotations and t.annotations.readOnlyHint))
+        return set(writes)
+    app.router.routes.append(Route('/mcp', endpoint=_Guard(mcp.streamable_http_app(), token_fn, write_names)))
     # ------------------------------------------------ changes the app picks up (docs/sync-api.md)
     @mcp.tool(annotations=ToolAnnotations(title='Edit a food entry', **WRITE))
     async def update_food(entry_id: str, name: Optional[str] = None, kcal: Optional[float] = None, meal: Optional[str] = None,

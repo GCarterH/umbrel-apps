@@ -1,13 +1,13 @@
 """App settings and goals (PUT/GET/DELETE /api/v1/settings/{key}), one JSON value per key, so Claude can see and change
 them and the app picks the change up from the changes feed. Known keys (sync-api.md has their shapes): food_target,
-dose_plan, fasting_goal, training. Other keys are kept too. An app write carrying an older updated_at than the stored
+dose_plan, fasting_goal, training, week_changes (checked: training_week.check). Other keys are kept too. An app write carrying an older updated_at than the stored
 one is refused as stale (newest wins).
 """
 import json
 from . import db, timeutil as T
 from .documents import ID_RE
 
-KNOWN = ('food_target', 'dose_plan', 'fasting_goal', 'training')
+KNOWN = ('food_target', 'dose_plan', 'fasting_goal', 'training', 'week_changes')
 
 
 class Bad(Exception):
@@ -34,6 +34,9 @@ def put(con, key, value, updated_at=None, origin='app'):
         raise Bad('key: letters, digits, dot, dash or underscore, up to 100')
     if value is None:
         raise Bad('missing value')
+    if key == 'week_changes':
+        from . import training_week   # imports this module
+        training_week.check(value)
     now = T.now()
     client = updated_at or now
     old = con.execute('SELECT * FROM settings WHERE key = ?', (key,)).fetchone()

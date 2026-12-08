@@ -1,0 +1,250 @@
+<!-- "Connect your AI" on the setup page (/connect). main.setup_page puts it before </main> and fills in
+     __HOME_MCP__ (this server's /mcp address) and __PORT__. Tokens are made and revoked through /setup/ai-tokens. -->
+<style>
+.ai h2{font-size:22px;font-weight:700;margin:40px 0 4px}
+.ai h3{font-size:17px;font-weight:600;margin:0 0 10px;display:flex;gap:10px;align-items:center}
+.ai .step{font:600 13px/24px ui-rounded,"SF Pro Rounded",-apple-system,sans-serif;width:24px;height:24px;border-radius:12px;background:var(--soft);color:var(--accent);text-align:center;flex:none}
+.ai input[type=text]{font:inherit;font-size:16px;width:100%;box-sizing:border-box;padding:10px 14px;border-radius:12px;border:0;background:var(--raised);color:var(--text);outline:none}
+.ai input[type=text]:focus{box-shadow:0 0 0 2px var(--accent)}
+.ai .seg{display:flex;background:var(--raised);border-radius:12px;padding:3px;gap:3px;margin:10px 0}
+.ai .seg button{background:transparent;color:var(--text);border-radius:9px;padding:7px 6px;font-weight:500;width:auto;flex:1;white-space:nowrap}
+@media (max-width:420px){.ai .seg button{font-size:14px;padding:7px 2px}}
+.ai .seg button[aria-pressed=true]{background:var(--surface);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.12)}
+.ai .note{color:var(--muted);font-size:13px;margin:8px 0 0}
+.ai pre{margin:8px 0 0;background:var(--raised);border-radius:12px;padding:12px 14px;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+.ai .copyrow{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-top:14px}
+.ai .copyrow .label{margin:0}
+.ai .link{background:none;width:auto;padding:0;border-radius:0;font-size:13px}
+.ai .fresh{background:var(--soft);border-radius:16px;padding:14px;margin-top:14px}
+.ai .fresh code{font-size:14px}
+.ai .tok{display:flex;gap:12px;align-items:center;padding:12px 0;border-top:1px solid var(--hairline)}
+.ai .tok:first-child{border-top:0}
+.ai .tok .what{flex:1;min-width:0}
+.ai .tok .what b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.ai .tok.gone{opacity:.45}
+.ai .tok button{width:auto;padding:6px 14px;font-size:13px}
+.ai ol{margin:6px 0 0;padding-left:20px} .ai li{margin:4px 0}
+.ai details summary{cursor:pointer;color:var(--accent);font-weight:600;font-size:15px;margin-top:14px}
+.ai .err{color:#FF3B30;font-size:13px;margin:8px 0 0;min-height:0}
+</style>
+<section class="ai" id="ai">
+<h2>Connect your AI</h2>
+<div class="muted">Let Claude or another MCP assistant read your health data, and log or edit entries if you allow it.</div>
+
+<div class="box">
+<h3><span class="step">1</span>Make a token</h3>
+<input type="text" id="ai-name" maxlength="60" placeholder="Name, e.g. Claude on my Mac" aria-label="Token name">
+<div class="seg" role="group" aria-label="What it can do">
+<button type="button" data-scope="read" aria-pressed="true">Read only</button>
+<button type="button" data-scope="write" aria-pressed="false">Read and write</button>
+</div>
+<p class="note" id="ai-scope-note"></p>
+<button type="button" id="ai-make" style="margin-top:14px">Make token</button>
+<p class="err" id="ai-err" role="alert"></p>
+<div class="fresh" id="ai-fresh" hidden>
+<div class="label">Your new token</div><code id="ai-fresh-token"></code>
+<div class="copyrow"><span class="note" style="margin:0">Shown once. The server keeps only a fingerprint.</span><button type="button" class="link" data-copy="ai-fresh-token">Copy</button></div>
+</div>
+<div id="ai-list" style="margin-top:14px"></div>
+</div>
+
+<div class="box">
+<h3><span class="step">2</span>Choose the address</h3>
+<div class="seg" role="group" aria-label="Where the assistant runs">
+<button type="button" data-where="home" aria-pressed="true">At home</button>
+<button type="button" data-where="tailnet" aria-pressed="false">Tailscale</button>
+<button type="button" data-where="funnel" aria-pressed="false">Internet</button>
+</div>
+<div id="ai-ts" hidden><input type="text" id="ai-tsname" placeholder="Tailscale name, e.g. umbrel.tail1234.ts.net" aria-label="Tailscale name" autocapitalize="off" spellcheck="false"></div>
+<pre id="ai-url"></pre>
+<p class="note" id="ai-where-note"></p>
+<details><summary>Give someone access over Tailscale</summary>
+<ol>
+<li>They install Tailscale from <a href="https://tailscale.com/download" target="_blank" rel="noopener">tailscale.com/download</a> and sign in.</li>
+<li>In the Tailscale admin console, open <b>Machines</b>, find this server and choose <b>Share</b>, then send them the link. Or invite them to your tailnet under <b>Users</b>.</li>
+<li>Give this server the tag <code>tag:health-sync</code> (<b>Machines</b> &rsaquo; &hellip; &rsaquo; <b>Edit ACL tags</b>).</li>
+<li>In <b>Access controls</b>, limit them to this port. The rules below replace the default allow-all rule: you (admins) keep full access, and shared or invited people reach only port __PORT__ on this server.</li>
+</ol>
+<div class="copyrow"><span class="label">Access rules</span><button type="button" class="link" data-copy="ai-acl">Copy</button></div>
+<pre id="ai-acl"></pre>
+<p class="note">Put their email in <code>group:health-guests</code> if you invited them. Check the preview in the admin console before you save.</p>
+</details>
+</div>
+
+<div class="box">
+<h3><span class="step">3</span>Add it to your AI</h3>
+<div class="seg" role="group" aria-label="Which assistant">
+<button type="button" data-client="code" aria-pressed="true">Claude Code</button>
+<button type="button" data-client="app" aria-pressed="false">Claude app</button>
+<button type="button" data-client="other" aria-pressed="false">Other</button>
+</div>
+<div id="ai-client"></div>
+</div>
+
+<div class="box">
+<h3><span class="step">4</span>Hand it over</h3>
+<p class="note" style="margin-top:0">Everything above in one block, for someone setting up their own assistant.</p>
+<pre id="ai-all"></pre>
+<p class="err" id="ai-all-warn"></p>
+<button type="button" data-copy="ai-all" style="margin-top:14px">Copy all</button>
+</div>
+</section>
+<script>
+(() => {
+const HOME = __HOME_MCP__, PORT = '__PORT__', NO_TOKEN = '<paste the token here>';
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const SCOPE_NOTES = {
+  read: 'Reads everything: days, sleep, weight, food, doses, training, documents. Can’t change anything.',
+  write: 'Reads everything, and can log, edit and delete food, weight, doses, training, plans, fasts and settings.',
+};
+const st = { scope: 'read', where: 'home', client: 'code', token: '', tokenScope: '', ts: localStorage.getItem('hs-ts-name') || '' };
+
+function pick(attr, value) {
+  document.querySelectorAll(`.ai [data-${attr}]`).forEach(b => b.setAttribute('aria-pressed', String(b.dataset[attr] === value)));
+}
+function host() { return st.ts.trim().replace(/^https?:\/\//, '').replace(/[\/:].*$/, ''); }
+function url() {
+  if (st.where === 'home') return HOME;
+  const h = host() || 'your-server.your-tailnet.ts.net';
+  return st.where === 'tailnet' ? `http://${h}:${PORT}/mcp` : `https://${h}/mcp`;
+}
+function tok() { return st.token || NO_TOKEN; }
+
+const WHERE_NOTES = {
+  home: 'Works on the same Wi-Fi as this server.',
+  tailnet: 'Works anywhere the assistant’s computer is signed in to your tailnet. Claude Code and desktop MCP clients can use it; the Claude app’s connectors can’t.',
+  funnel: `For the Claude app (claude.ai, desktop and mobile), whose connectors reach the server from Anthropic’s cloud. Turn on Tailscale Funnel on this server: tailscale funnel --bg ${PORT}. The address is then public; the token still guards it.`,
+};
+
+function clientSteps() {
+  const u = url(), t = tok();
+  if (st.client === 'code') return {
+    steps: ['In a terminal, run:'],
+    block: `claude mcp add --transport http health-sync ${u} --header "Authorization: Bearer ${t}"`,
+    after: 'Add --scope user to have it in every project. Check it with /mcp inside Claude Code.',
+  };
+  if (st.client === 'app') return {
+    steps: ['In Claude, open Settings › Connectors and choose Add custom connector.', 'Name: Health Sync. URL: the address below.',
+            'Under Request headers, add Authorization with the value below.', 'Save, then turn it on in a chat from the tools menu.'],
+    block: `URL: ${u}\nAuthorization: Bearer ${t}`,
+    after: st.where === 'funnel' ? '' : 'The Claude app needs the Internet address (step 2): its connectors can’t reach a home or tailnet address.',
+  };
+  return {
+    steps: ['Add this to the client’s MCP settings (streamable HTTP):'],
+    block: JSON.stringify({ mcpServers: { 'health-sync': { type: 'http', url: u, headers: { Authorization: `Bearer ${t}` } } } }, null, 2),
+    after: 'Some clients call the type "streamable-http", or take the URL and header in their own fields.',
+  };
+}
+
+function acl() {
+  return JSON.stringify({
+    groups: { 'group:health-guests': ['friend@example.com'] },
+    tagOwners: { 'tag:health-sync': ['autogroup:admin'] },
+    grants: [
+      { src: ['autogroup:admin'], dst: ['*'], ip: ['*'] },
+      { src: ['autogroup:shared', 'group:health-guests'], dst: ['tag:health-sync'], ip: [`tcp:${PORT}`] },
+    ],
+  }, null, 2);
+}
+
+function handover() {
+  const h = host() || 'your-server.your-tailnet.ts.net', t = tok();
+  const scope = st.token ? (st.tokenScope === 'write' ? 'read and write' : 'read only') : 'make one on the Connect page';
+  return [
+    'Health Sync: connect your AI (MCP)',
+    '',
+    'Addresses',
+    `  At home:        ${HOME}`,
+    `  Tailscale:      http://${h}:${PORT}/mcp`,
+    `  Internet:       https://${h}/mcp  (needs Tailscale Funnel on the server; for the Claude app)`,
+    '',
+    `Token (${scope})`,
+    `  ${t}`,
+    '  Send it as the header  Authorization: Bearer <token>. It works on /mcp only. Revoke it on the Connect page.',
+    '',
+    'Claude Code',
+    `  claude mcp add --transport http health-sync ${url()} --header "Authorization: Bearer ${t}"`,
+    '',
+    'Claude app (claude.ai, desktop, mobile)',
+    '  Settings > Connectors > Add custom connector',
+    `  Name: Health Sync   URL: https://${h}/mcp`,
+    `  Request headers: Authorization = Bearer ${t}`,
+    '',
+    'Other MCP clients (streamable HTTP)',
+    JSON.stringify({ mcpServers: { 'health-sync': { type: 'http', url: url(), headers: { Authorization: `Bearer ${t}` } } } }, null, 2)
+      .split('\n').map(l => '  ' + l).join('\n'),
+    '',
+    'Away from home, over Tailscale',
+    '  1. Install Tailscale (tailscale.com/download) and sign in.',
+    '  2. Accept the share link for the server, or the invite to the tailnet.',
+    `  3. Use the Tailscale address above. Only port ${PORT} on that server is open to you.`,
+  ].join('\n');
+}
+
+function render() {
+  pick('scope', st.scope); pick('where', st.where); pick('client', st.client);
+  $('ai-scope-note').textContent = SCOPE_NOTES[st.scope] + ' Either way it works on /mcp only, never on the phone’s sync.';
+  $('ai-ts').hidden = st.where === 'home';
+  $('ai-url').textContent = url();
+  $('ai-where-note').textContent = WHERE_NOTES[st.where];
+  $('ai-acl').textContent = acl();
+  const c = clientSteps();
+  $('ai-client').innerHTML = (c.steps.length > 1 ? '<ol>' + c.steps.map(s => `<li>${esc(s)}</li>`).join('') + '</ol>' : `<p style="margin:0">${esc(c.steps[0])}</p>`) +
+    `<div class="copyrow"><span class="label">${st.client === 'other' ? 'Settings' : st.client === 'app' ? 'Connector' : 'Command'}</span><button type="button" class="link" data-copy="ai-client-block">Copy</button></div>` +
+    `<pre id="ai-client-block">${esc(c.block)}</pre>` + (c.after ? `<p class="note">${esc(c.after)}</p>` : '');
+  $('ai-all').textContent = handover();
+  $('ai-all-warn').textContent = st.token ? 'This block holds a live token: send it only to the person it’s for.' : '';
+}
+
+async function call(path, body) {
+  const r = await fetch(path, body === undefined ? { credentials: 'same-origin' }
+    : { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail || `The server answered ${r.status}`);
+  return j;
+}
+
+const day = s => s ? new Date(s).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+async function loadTokens() {
+  try {
+    const { tokens } = await call('/setup/ai-tokens');
+    $('ai-list').innerHTML = tokens.length ? tokens.map(t => `<div class="tok${t.revoked_at ? ' gone' : ''}"><div class="what"><b>${esc(t.name)}</b>` +
+      `<span class="muted">${esc(t.scope_name)} · …${esc(t.hint)} · made ${esc(day(t.created_at))}` +
+      (t.revoked_at ? ` · revoked ${esc(day(t.revoked_at))}` : t.last_used_at ? ` · used ${esc(day(t.last_used_at))}` : ' · not used yet') +
+      `</span></div>${t.revoked_at ? '' : `<button type="button" data-revoke="${esc(t.id)}" data-name="${esc(t.name)}">Revoke</button>`}</div>`).join('') : '';
+  } catch (e) { $('ai-err').textContent = e.message; }
+}
+
+document.querySelector('.ai').addEventListener('click', async ev => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  if (b.dataset.scope) { st.scope = b.dataset.scope; render(); }
+  else if (b.dataset.where) { st.where = b.dataset.where; render(); if (st.where !== 'home' && !st.ts) $('ai-tsname').focus(); }
+  else if (b.dataset.client) { st.client = b.dataset.client; if (st.client === 'app') st.where = 'funnel'; render(); }   // its connectors need a public address
+  else if (b.dataset.copy) {
+    await navigator.clipboard.writeText($(b.dataset.copy).textContent);
+    const was = b.textContent; b.textContent = 'Copied'; setTimeout(() => { b.textContent = was; }, 1500);
+  } else if (b.dataset.revoke) {
+    if (!confirm(`Revoke “${b.dataset.name}”? Its assistant loses access at once.`)) return;
+    try { await call(`/setup/ai-tokens/${encodeURIComponent(b.dataset.revoke)}/revoke`, {}); } catch (e) { $('ai-err').textContent = e.message; }
+    loadTokens();
+  } else if (b.id === 'ai-make') {
+    $('ai-err').textContent = '';
+    const name = $('ai-name').value.trim();
+    if (!name) { $('ai-err').textContent = 'Give it a name first.'; $('ai-name').focus(); return; }
+    b.disabled = true;
+    try {
+      const t = await call('/setup/ai-tokens', { name, scope: st.scope });
+      st.token = t.token; st.tokenScope = t.scope;
+      $('ai-fresh-token').textContent = t.token; $('ai-fresh').hidden = false; $('ai-name').value = '';
+      render(); loadTokens();
+    } catch (e) { $('ai-err').textContent = e.message; }
+    b.disabled = false;
+  }
+});
+$('ai-tsname').value = st.ts;
+$('ai-tsname').addEventListener('input', e => { st.ts = e.target.value; localStorage.setItem('hs-ts-name', st.ts.trim()); render(); });
+render(); loadTokens();
+})();
+</script>

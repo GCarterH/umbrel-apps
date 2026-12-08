@@ -346,6 +346,18 @@ CREATE TABLE IF NOT EXISTS glucose_readings (
     deleted_at TEXT
 );
 
+-- Tokens for AI assistants on /mcp (ai_tokens.py): only a hash is kept, so a token is shown once, when it's made.
+CREATE TABLE IF NOT EXISTS ai_tokens (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    hash TEXT NOT NULL UNIQUE,
+    hint TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
+
 -- Camera and pulse-mirror scans against the strap and Watch (scans.py), kept whole for checking accuracy.
 CREATE TABLE IF NOT EXISTS scan_comparisons (
     id TEXT PRIMARY KEY,
