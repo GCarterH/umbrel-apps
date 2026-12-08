@@ -5,7 +5,7 @@ is the uuid of its DietaryEnergyConsumed sample, so when the phone reports that 
 entry is deleted here too (ingest.deletions), as weigh-ins are through their BodyMass sample.
 """
 import datetime as dt, json
-from . import db, timeutil as T
+from . import db, settings, timeutil as T
 from .config import HOME_TZ
 from .ingest import Reject
 
@@ -15,7 +15,7 @@ REAL = ['serving_g', 'kcal', 'protein_g', 'carbs_g', 'fat_g', 'sat_fat_g', 'suga
 TEXT = ['meal', 'name', 'brand', 'barcode', 'source']
 KNOWN = {'id', 'logged_at', 'time_zone'} | set(REAL) | set(TEXT)
 COLS = ['id', 'logged_at', 'time_zone'] + TEXT + REAL + ['extra_json']
-FIELDS = ['id', 'logged_at', 'local', 'time_zone'] + TEXT + REAL + ['extra', 'received_at']
+FIELDS = ['id', 'logged_at', 'local', 'time_zone'] + TEXT + REAL + ['extra', 'received_at', 'origin', 'updated_at']
 
 
 def _number(f, k):
@@ -59,12 +59,13 @@ def _row(f):
     return row
 
 
-def store(con, items):
+def store(con, items, origin='app'):
     """Insert new entries; an id already stored counts as a duplicate, keeping only its latest meal. Returns {accepted, duplicates, rejected}.
-    An entry deleted on the phone before it got here stays deleted (its id is in deletions)."""
+    An entry deleted on the phone before it got here stays deleted (its id is in deletions). origin: app or agent."""
     accepted = duplicates = 0
     rejected, now = [], T.now()
-    sql = f'INSERT OR IGNORE INTO food_log ({",".join(COLS)}, received_at, deleted_at) VALUES ({",".join("?" * (len(COLS) + 2))})'
+    sql = (f'INSERT OR IGNORE INTO food_log ({",".join(COLS)}, received_at, deleted_at, origin, updated_at) '
+           f'VALUES ({",".join("?" * (len(COLS) + 4))})')
     for f in items:
         try:
             row = _row(f)
@@ -72,11 +73,15 @@ def store(con, items):
             rejected.append({'id': f.get('id') if isinstance(f, dict) and isinstance(f.get('id'), str) else None, 'reason': str(e)})
             continue
         gone = con.execute('SELECT deleted_at FROM deletions WHERE uuid = ?', (row['id'],)).fetchone()
-        if con.execute(sql, [row[c] for c in COLS] + [now, gone[0] if gone else None]).rowcount:
+        if con.execute(sql, [row[c] for c in COLS] + [now, gone[0] if gone else None, origin, now]).rowcount:
             accepted += 1
+            if not gone:
+                db.record_change(con, 'food', row['id'], 'upsert', origin)
         else:
             # Sent again because it was moved to another meal on the phone.
-            con.execute('UPDATE food_log SET meal = ? WHERE id = ?', (row['meal'], row['id']))
+            if con.execute('UPDATE food_log SET meal = ?, updated_at = ?, origin = ? WHERE id = ? AND meal IS NOT ?',
+                           (row['meal'], now, origin, row['id'], row['meal'])).rowcount:
+                db.record_change(con, 'food', row['id'], 'upsert', origin)
             duplicates += 1
     return dict(accepted=accepted, duplicates=duplicates, rejected=rejected)
 
@@ -107,16 +112,17 @@ def _shift(ds, n):
     return (dt.date.fromisoformat(ds) + dt.timedelta(days=n)).isoformat()
 
 
-# The current daily target, worked out on the phone (PUT /api/v1/food/target). Kept in meta as JSON.
+# The current daily target, worked out on the phone (PUT /api/v1/food/target). Kept as the food_target setting
+# (settings.py) since 0.3.7, so it's in the changes feed; meta held it before.
 TARGET_KEYS = ['kcal', 'protein_g', 'carbs_g', 'fat_g', 'fibre_g']
 
 
 def target(con):
-    v = db.get_meta(con, 'food_target')
-    return json.loads(v) if v else None
+    s = settings.one(con, 'food_target')
+    return s['value'] if s else None
 
 
-def set_target(con, body):
+def set_target(con, body, origin='app', updated_at=None):
     if not isinstance(body, dict):
         raise Reject('expected a JSON object')
     t = {}
@@ -128,5 +134,5 @@ def set_target(con, body):
     if extra:
         t['extra'] = extra
     t['updated_at'] = T.now()
-    db.set_meta(con, 'food_target', json.dumps(t, separators=(',', ':'), ensure_ascii=False))
+    settings.put(con, 'food_target', t, updated_at=updated_at, origin=origin)
     return t

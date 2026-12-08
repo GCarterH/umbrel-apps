@@ -3,7 +3,7 @@ kept apart from Apple Health's samples so nothing is lost where HealthKit has no
 BMI, body fat and lean mass to Apple Health, which arrive through /samples as usual; body.py merges the two.
 """
 import json
-from . import timeutil as T
+from . import db, timeutil as T
 from .config import HOME_TZ
 from .ingest import Reject
 
@@ -12,7 +12,7 @@ INT = ['impedance_ohms', 'bmr_kcal']
 TEXT = ['scale_model', 'formula', 'source', 'app_version']
 KNOWN = {'id', 'measured_at', 'time_zone', 'profile'} | set(REAL) | set(INT) | set(TEXT)
 COLS = ['id', 'measured_at', 'time_zone'] + REAL + INT + ['profile_json'] + TEXT + ['extra_json']
-FIELDS = ['id', 'measured_at', 'local', 'time_zone'] + REAL + INT + ['profile'] + TEXT + ['extra', 'received_at']
+FIELDS = ['id', 'measured_at', 'local', 'time_zone'] + REAL + INT + ['profile'] + TEXT + ['extra', 'received_at', 'origin', 'updated_at']
 
 
 def _number(w, k, whole):
@@ -56,19 +56,20 @@ def _row(w):
     return row
 
 
-def store(con, items):
+def store(con, items, origin='app'):
     """Insert new weigh-ins; an id already stored counts as a duplicate. Returns {accepted, duplicates, rejected}."""
     accepted = duplicates = 0
     rejected, now = [], T.now()
-    sql = f'INSERT OR IGNORE INTO weighins ({",".join(COLS)}, received_at) VALUES ({",".join("?" * (len(COLS) + 1))})'
+    sql = f'INSERT OR IGNORE INTO weighins ({",".join(COLS)}, received_at, origin, updated_at) VALUES ({",".join("?" * (len(COLS) + 3))})'
     for w in items:
         try:
             row = _row(w)
         except Reject as e:
             rejected.append({'id': w.get('id') if isinstance(w, dict) and isinstance(w.get('id'), str) else None, 'reason': str(e)})
             continue
-        if con.execute(sql, [row[c] for c in COLS] + [now]).rowcount:
+        if con.execute(sql, [row[c] for c in COLS] + [now, origin, now]).rowcount:
             accepted += 1
+            db.record_change(con, 'weigh_in', row['id'], 'upsert', origin)
         else:
             duplicates += 1
     return dict(accepted=accepted, duplicates=duplicates, rejected=rejected)

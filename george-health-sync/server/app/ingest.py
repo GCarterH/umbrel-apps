@@ -268,11 +268,17 @@ def deletions(con, records):
         typ = r.get('type') if isinstance(r.get('type'), str) else None
         cur = con.execute('INSERT OR IGNORE INTO deletions (uuid, type, deleted_at) VALUES (?,?,?)', (uid, typ, now))
         # A scale weigh-in's id is its BodyMass sample's uuid: deleting the weight in Health deletes the weigh-in too.
-        con.execute('UPDATE weighins SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL', (now, uid))
+        if con.execute("UPDATE weighins SET deleted_at = ?, updated_at = ?, origin = 'app' WHERE id = ? AND deleted_at IS NULL",
+                       (now, now, uid)).rowcount:
+            db.record_change(con, 'weigh_in', uid, 'delete')
         # A food log entry's id is its DietaryEnergyConsumed sample's uuid: Undo or delete on the phone deletes it here.
-        con.execute('UPDATE food_log SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL', (now, uid))
+        if con.execute("UPDATE food_log SET deleted_at = ?, updated_at = ?, origin = 'app' WHERE id = ? AND deleted_at IS NULL",
+                       (now, now, uid)).rowcount:
+            db.record_change(con, 'food', uid, 'delete')
         # A training session goes with its Apple Health workout.
-        con.execute('UPDATE training_sessions SET deleted_at = ? WHERE hk_workout_uuid = ? AND deleted_at IS NULL', (now, uid))
+        for (sid,) in con.execute('SELECT id FROM training_sessions WHERE hk_workout_uuid = ? AND deleted_at IS NULL', (uid,)).fetchall():
+            con.execute('UPDATE training_sessions SET deleted_at = ?, updated_at = ? WHERE id = ?', (now, now, sid))
+            db.record_change(con, 'training', sid, 'delete')
         if cur.rowcount:
             accepted += 1
         else:

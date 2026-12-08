@@ -3,10 +3,10 @@ pharmacogenomic (DNA medication) report. Each has metadata, an optional structur
 file (a PDF), kept in data/documents/ under its SHA-256. Documents never expire.
 
 PUT /api/v1/documents/{id} stores or replaces one; GET /api/v1/documents lists them; GET .../{id} returns one;
-GET .../{id}/file returns the file.
+GET .../{id}/file returns the file; DELETE .../{id} marks one deleted (a later PUT brings it back).
 """
 import base64, binascii, hashlib, json, os, re
-from . import config, timeutil as T
+from . import config, db, timeutil as T
 
 DIR = os.path.join(config.DATA_DIR, 'documents')
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,100}$')
@@ -40,7 +40,7 @@ def save_file(data, name):
     return sha, path
 
 
-def put(con, doc_id, body):
+def put(con, doc_id, body, origin='app'):
     """Store or replace a document. A request without a file keeps the stored one."""
     if not ID_RE.match(doc_id or ''):
         raise Bad('id: letters, digits, dot, dash or underscore, up to 100')
@@ -74,9 +74,19 @@ def put(con, doc_id, body):
     now = T.now()
     cols = ['id', 'kind', 'title', 'issued_on', 'provider', 'notes', 'structured_json', 'file_name', 'content_type', 'file_size', 'file_sha256']
     con.execute(f'INSERT INTO documents ({",".join(cols)}, created_at, updated_at) VALUES ({",".join("?" * (len(cols) + 2))}) '
-                'ON CONFLICT(id) DO UPDATE SET ' + ', '.join(f'{c} = excluded.{c}' for c in cols[1:]) + ', updated_at = excluded.updated_at',
+                'ON CONFLICT(id) DO UPDATE SET ' + ', '.join(f'{c} = excluded.{c}' for c in cols[1:]) + ', updated_at = excluded.updated_at, deleted_at = NULL',   # saving a deleted one brings it back
                 [row[c] for c in cols] + [now, now])
+    db.record_change(con, 'document', doc_id, 'upsert', origin)
     return dict(id=doc_id, created=old is None, file_sha256=row['file_sha256'], file_size=row['file_size'])
+
+
+def delete(con, doc_id, origin='app'):
+    """Mark a document deleted (its file stays in data/documents/). True if it was there and not already deleted."""
+    n = con.execute('UPDATE documents SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+                    (T.now(), T.now(), doc_id)).rowcount
+    if n:
+        db.record_change(con, 'document', doc_id, 'delete', origin)
+    return n > 0
 
 
 def as_dict(r):

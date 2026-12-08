@@ -8,7 +8,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-from . import __version__, body, config, mcp_server, daily as D, dailycache, dayview, db, documents, doses, food, insights, rhythm, training, whoop, idindex, ingest, spool, timeutil as T, weighins
+from . import __version__, body, config, mcp_server, daily as D, dailycache, dayview, db, documents, doses, food, insights, rhythm, training, whoop, idindex, ingest, plans, spool, timeutil as T, weighins
+from . import changes, fasts, readings, scans, settings
+from .plans import ROUTINES
 
 log = logging.getLogger('healthsync')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -517,6 +519,220 @@ def get_document(doc_id: str, request: Request):
     if not d:
         raise HTTPException(404, 'no such document')
     return d
+
+
+@app.delete('/api/v1/documents/{doc_id}')
+async def delete_document(doc_id: str, request: Request):
+    """Delete a document (kept, marked deleted; its file stays). 404 if there's no such document, or it's already deleted."""
+    auth(request)
+
+    def work():
+        with db.write_lock:
+            con = db.writer()
+            with con:
+                return documents.delete(con, doc_id)
+    if not await run_in_threadpool(work):
+        raise HTTPException(404, 'no such document')
+    return dict(deleted=doc_id)
+
+
+# ---------------------------------------------------------------- app data Claude can change too (docs/sync-api.md)
+async def _put(request, fn):
+    """Read a JSON body (gzip or plain), run fn(con, body) in one write transaction. 400 for a bad body, 409 with the
+    stored version when the body's updated_at is older than it (newest wins)."""
+    auth(request)
+    raw = await request.body()
+    enc = request.headers.get('content-encoding', '').lower().strip()
+
+    def work():
+        body = _have_body(raw, enc)
+        with db.write_lock:
+            con = db.writer()
+            with con:
+                return fn(con, body)
+    try:
+        return await run_in_threadpool(work)
+    except spool.BadBody as e:
+        raise HTTPException(e.status, str(e))
+    except (plans.Bad, settings.Bad, ingest.Reject) as e:
+        raise HTTPException(400, str(e))
+    except settings.Stale as e:
+        return JSONResponse(status_code=409, content=dict(detail='a newer version is stored', current=e.current))
+
+
+async def _delete(request, fn, rid, what):
+    auth(request)
+
+    def work():
+        with db.write_lock:
+            con = db.writer()
+            with con:
+                return fn(con, rid)
+    if not await run_in_threadpool(work):
+        raise HTTPException(404, f'no such {what}')
+    return dict(deleted=rid)
+
+
+def _one(found, what):
+    if not found:
+        raise HTTPException(404, f'no such {what}')
+    return found
+
+
+@app.get('/api/v1/changes')
+def get_changes(request: Request, since: int = 0, limit: int = 500, kinds: str = None):
+    """What changed after seq `since` in the kinds the app shows, each item once at its latest seq, with its current
+    data or as a tombstone: {changes: [{seq, kind, id, op, origin, at, data}], next, more, latest}. Read again with
+    since=next while more is true. kinds = comma-separated, to narrow it."""
+    auth(request)
+    want = [k.strip() for k in kinds.split(',') if k.strip()] if kinds else None
+    if want and any(k not in changes.KINDS for k in want):
+        raise HTTPException(400, 'kinds: ' + ', '.join(changes.KINDS))
+    return changes.feed(db.reader(), max(0, since), limit, want)
+
+
+@app.put('/api/v1/plans/{plan_id}')
+async def put_plan(plan_id: str, request: Request):
+    """Store or replace a workout plan as the app sends it: {"name", "days": [{"name", "exercises": [{"name", "sets",
+    "reps"}], "cardio"}], "notes", "updated_at"}, gzip or plain. Only an object with a days list is required. The app
+    keeps the plan in use at id "current". Reply {id, created}; 409 {detail, current} if updated_at is older than
+    the stored plan's."""
+    return await _put(request, lambda con, b: plans.put(con, plan_id, b))
+
+
+@app.get('/api/v1/plans')
+def get_plans(request: Request):
+    """Every workout plan, most recently changed first (deleted ones left out)."""
+    auth(request)
+    return dict(fields=plans.FIELDS, plans=plans.listing(db.reader()))
+
+
+@app.get('/api/v1/plans/{plan_id}')
+def get_plan(plan_id: str, request: Request):
+    auth(request)
+    return _one(plans.one(db.reader(), plan_id), 'plan')
+
+
+@app.delete('/api/v1/plans/{plan_id}')
+async def delete_plan(plan_id: str, request: Request):
+    """Delete a plan (kept, marked deleted). 404 if there's no such plan, or it's already deleted."""
+    return await _delete(request, plans.delete, plan_id, 'plan')
+
+
+@app.put('/api/v1/routines/{routine_id}')
+async def put_routine(routine_id: str, request: Request):
+    """Store or replace a saved routine as the app sends it ({"name", ..., "updated_at"}; any object). Reply {id,
+    created}; 409 {detail, current} if updated_at is older than the stored one's."""
+    return await _put(request, lambda con, b: ROUTINES.put(con, routine_id, b))
+
+
+@app.get('/api/v1/routines')
+def get_routines(request: Request):
+    auth(request)
+    return dict(fields=ROUTINES.FIELDS, routines=ROUTINES.listing(db.reader()))
+
+
+@app.get('/api/v1/routines/{routine_id}')
+def get_routine(routine_id: str, request: Request):
+    auth(request)
+    return _one(ROUTINES.one(db.reader(), routine_id), 'routine')
+
+
+@app.delete('/api/v1/routines/{routine_id}')
+async def delete_routine(routine_id: str, request: Request):
+    return await _delete(request, ROUTINES.delete, routine_id, 'routine')
+
+
+@app.put('/api/v1/fasts/{fast_id}')
+async def put_fast(fast_id: str, request: Request):
+    """Store or replace a fast: {"started_at", "ended_at" (null while running), "goal_hours", "time_zone", "notes",
+    "updated_at"}. Ending a fast is a PUT with ended_at. Reply {id, created}; 409 {detail, current} if stale."""
+    return await _put(request, lambda con, b: fasts.put(con, fast_id, b))
+
+
+@app.get('/api/v1/fasts')
+def get_fasts(request: Request, from_: str = Query(None, alias='from'), to: str = None):
+    """Fasts started from/to (UTC dates, both optional), newest first."""
+    auth(request)
+    f = _date(from_, 'from') if from_ else None
+    t = _date(to, 'to') if to else None
+    return dict(fields=fasts.FIELDS, fasts=fasts.rows(db.reader(), f, t))
+
+
+@app.get('/api/v1/fasts/{fast_id}')
+def get_fast(fast_id: str, request: Request):
+    auth(request)
+    return _one(fasts.one(db.reader(), fast_id), 'fast')
+
+
+@app.delete('/api/v1/fasts/{fast_id}')
+async def delete_fast(fast_id: str, request: Request):
+    return await _delete(request, fasts.delete, fast_id, 'fast')
+
+
+@app.put('/api/v1/settings/{key}')
+async def put_setting(key: str, request: Request):
+    """Store a setting: {"value": <any JSON>, "updated_at": "<ISO time>"}. Keys: food_target (as PUT /food/target),
+    dose_plan, fasting_goal, training; others are kept too. Reply the stored setting; 409 {detail, current} if stale."""
+    def work(con, b):
+        if not isinstance(b, dict) or 'value' not in b:
+            raise settings.Bad('expected {"value": ..., "updated_at": ...}')
+        if key == 'food_target':
+            food.set_target(con, b['value'], updated_at=b.get('updated_at'))
+            return settings.one(con, key)
+        return settings.put(con, key, b['value'], b.get('updated_at'))
+    return await _put(request, work)
+
+
+@app.get('/api/v1/settings')
+def get_settings(request: Request):
+    auth(request)
+    return dict(settings=settings.listing(db.reader()))
+
+
+@app.get('/api/v1/settings/{key}')
+def get_setting(key: str, request: Request):
+    auth(request)
+    return _one(settings.one(db.reader(), key), 'setting')
+
+
+@app.delete('/api/v1/settings/{key}')
+async def delete_setting(key: str, request: Request):
+    return await _delete(request, settings.delete, key, 'setting')
+
+
+@app.get('/api/v1/bp')
+def get_bp(request: Request, from_: str = Query(None, alias='from'), to: str = None):
+    """Blood pressure readings Claude logged, for the app to write into Apple Health (UTC dates, both optional)."""
+    auth(request)
+    return dict(readings=readings.rows(db.reader(), 'bp_readings', _date(from_, 'from') if from_ else None, _date(to, 'to') if to else None))
+
+
+@app.get('/api/v1/glucose')
+def get_glucose(request: Request, from_: str = Query(None, alias='from'), to: str = None):
+    """Glucose readings Claude logged, for the app to write into Apple Health (UTC dates, both optional)."""
+    auth(request)
+    return dict(readings=readings.rows(db.reader(), 'glucose_readings', _date(from_, 'from') if from_ else None, _date(to, 'to') if to else None))
+
+
+@app.post('/api/v1/scan-comparisons')
+async def post_scan_comparisons(request: Request):
+    """Scan comparisons from the app: {"items": [{id, kind, start, end, phone, strap, watch, pairs, app_version}]}, gzip
+    or plain, kept whole (scans.py). Reply {stored (new and already stored), rejected: [{id, reason}]}."""
+    def work(con, b):
+        items = b.get('items') if isinstance(b, dict) else None
+        if not isinstance(items, list):
+            raise ingest.Reject('expected {"items": [...]}')
+        if len(items) > 5000:
+            raise spool.BadBody(413, 'at most 5,000 items per request')
+        return scans.store(con, items)
+    return await _put(request, work)
+
+
+@app.get('/api/v1/scan-comparisons')
+def get_scan_comparisons(request: Request, from_: str = Query(None, alias='from'), to: str = None):
+    auth(request)
+    return dict(items=scans.rows(db.reader(), _date(from_, 'from') if from_ else None, _date(to, 'to') if to else None))
 
 
 @app.get('/api/v1/documents/{doc_id}/file')

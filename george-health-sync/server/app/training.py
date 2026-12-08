@@ -7,7 +7,7 @@ Exercise ids are free-exercise-db ids (github.com/yuhonas/free-exercise-db). Est
 records) is Epley's: weight × (1 + reps / 30), from working and failure sets only.
 """
 import json
-from . import timeutil as T
+from . import db, timeutil as T
 from .config import HOME_TZ
 from .ingest import Reject
 
@@ -101,7 +101,7 @@ def _parse(s):
     return row, sets
 
 
-def store(con, items):
+def store(con, items, origin='app'):
     """Insert or replace sessions (by id). Returns {accepted (new), updated, rejected}."""
     accepted = updated = 0
     rejected, now = [], T.now()
@@ -119,6 +119,7 @@ def store(con, items):
                     [row[c] for c in SESSION_COLS] + [old[0] if old else now, now, None])
         con.executemany(f'INSERT INTO training_sets ({",".join(SET_COLS)}) VALUES ({",".join("?" * len(SET_COLS))})',
                         [[x[c] for c in SET_COLS] for x in sets])
+        db.record_change(con, 'training', row['id'], 'upsert', origin)
         if old:
             updated += 1
         else:
@@ -126,8 +127,12 @@ def store(con, items):
     return dict(accepted=accepted, updated=updated, rejected=rejected)
 
 
-def delete(con, sid):
-    return con.execute('UPDATE training_sessions SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL', (T.now(), sid)).rowcount > 0
+def delete(con, sid, origin='app'):
+    n = con.execute('UPDATE training_sessions SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+                    (T.now(), T.now(), sid)).rowcount
+    if n:
+        db.record_change(con, 'training', sid, 'delete', origin)
+    return n > 0
 
 
 def _exercises(con, sid):

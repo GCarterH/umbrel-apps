@@ -257,6 +257,105 @@ CREATE TABLE IF NOT EXISTS documents (
     deleted_at TEXT
 );
 
+-- Workout plans from the app's Train tab (plans.py), kept as the app sends them. "current" is the plan in use.
+CREATE TABLE IF NOT EXISTS workout_plans (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    plan_json TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+-- Every change to a kind the app shows (sync-api.md): the app reads GET /api/v1/changes?since=<seq> and applies them.
+-- op is upsert or delete; origin is app (REST, the phone or the Mac) or agent (MCP, Claude). Rows are never removed.
+CREATE TABLE IF NOT EXISTS changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    id TEXT NOT NULL,
+    op TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS changes_kind_id ON changes (kind, id);
+
+-- Saved routines from the app's Train tab (routines.py), kept as sent, like workout_plans.
+CREATE TABLE IF NOT EXISTS routines (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    routine_json TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+-- Fasts (fasts.py): started, ended (null while running), the goal in hours.
+CREATE TABLE IF NOT EXISTS fasts (
+    id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    goal_hours REAL,
+    time_zone TEXT NOT NULL,
+    notes TEXT,
+    extra_json TEXT,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS fasts_started ON fasts (started_at);
+
+-- App settings and goals (settings.py), one JSON value per key: food_target, dose_plan, fasting_goal, training.
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+-- Blood pressure and glucose readings logged by Claude (readings.py), for the app to write into Apple Health.
+-- The phone's own readings go to Health and arrive as samples, not here.
+CREATE TABLE IF NOT EXISTS bp_readings (
+    id TEXT PRIMARY KEY,
+    measured_at TEXT NOT NULL,
+    time_zone TEXT NOT NULL,
+    systolic INTEGER NOT NULL,
+    diastolic INTEGER NOT NULL,
+    pulse INTEGER,
+    notes TEXT,
+    origin TEXT NOT NULL DEFAULT 'agent',
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS glucose_readings (
+    id TEXT PRIMARY KEY,
+    measured_at TEXT NOT NULL,
+    time_zone TEXT NOT NULL,
+    mmol_l REAL NOT NULL,
+    context TEXT,
+    notes TEXT,
+    origin TEXT NOT NULL DEFAULT 'agent',
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+-- Camera and pulse-mirror scans against the strap and Watch (scans.py), kept whole for checking accuracy.
+CREATE TABLE IF NOT EXISTS scan_comparisons (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    start TEXT NOT NULL,
+    "end" TEXT,
+    body_json TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+
 -- Saved daily summary for the dashboard and /daily (dailycache.py): one row per local date, as JSON.
 CREATE TABLE IF NOT EXISTS daily_cache (date TEXT PRIMARY KEY, row_json TEXT NOT NULL);
 -- Days to recalculate. gen is when a day was last marked: a day is only unmarked once the numbers calculated after
@@ -310,6 +409,12 @@ def bump(con, typ, count=0, deleted=0, newest=None):
                 'count = count + excluded.count, deleted = deleted + excluded.deleted, '
                 'newest = CASE WHEN excluded.newest > IFNULL(newest, \'\') THEN excluded.newest ELSE newest END',
                 (typ, count, deleted, newest))
+
+
+def record_change(con, kind, rid, op, origin='app'):
+    """Note a change for GET /api/v1/changes (changes.py). Call it inside the write's transaction."""
+    con.execute('INSERT INTO changes (kind, id, op, origin, at) VALUES (?,?,?,?,?)',
+                (kind, rid, op, origin, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
 
 
 def set_meta(con, key, value):
@@ -386,15 +491,34 @@ def migrate(path=None):
 
 # Columns added to existing tables after they were first created: (table, column, type). CREATE TABLE IF NOT EXISTS
 # doesn't add them to a database made by an older version, so init() does.
-ADDED_COLUMNS = [('training_sets', 'effort', 'TEXT')]   # 0.3.1: how an exercise felt (easy/right/hard)
+ADDED_COLUMNS = [('training_sets', 'effort', 'TEXT', None)]   # 0.3.1: how an exercise felt (easy/right/hard)
+# Who last changed a row (app or agent) and when, for the changes feed. The fill runs once, when the column is added.
+for _t in ('food_log', 'doses', 'weighins'):
+    ADDED_COLUMNS += [(_t, 'updated_at', 'TEXT', f'UPDATE {_t} SET updated_at = received_at'),
+                      (_t, 'origin', 'TEXT', f"UPDATE {_t} SET origin = 'app'")]
+ADDED_COLUMNS += [   # entries Claude logged before origin existed
+    ('food_log', 'origin', 'TEXT', "UPDATE food_log SET origin = 'agent' WHERE extra_json LIKE '%\"logged_by\":\"claude\"%'"),
+    ('weighins', 'origin', 'TEXT', "UPDATE weighins SET origin = 'agent' WHERE source = 'Claude'"),
+    ('workout_plans', 'client_updated_at', 'TEXT', None),
+    ('workout_plans', 'origin', 'TEXT', "UPDATE workout_plans SET origin = 'app'"),
+]
 
 
 def init(path=None):
     con = connect(path)
     con.executescript(SCHEMA)
-    for table, col, typ in ADDED_COLUMNS:
-        if col not in [r[1] for r in con.execute(f'PRAGMA table_info({table})')]:
+    added = set()
+    for table, col, typ, fill in ADDED_COLUMNS:
+        if (table, col) not in added and col not in [r[1] for r in con.execute(f'PRAGMA table_info({table})')]:
             con.execute(f'ALTER TABLE {table} ADD COLUMN {col} {typ}')
+            added.add((table, col))
+        if fill and (table, col) in added:
+            con.execute(fill)
+    # 0.3.7: the food target moved from meta to settings, so it's in the changes feed like other settings.
+    old_target = get_meta(con, 'food_target')
+    if old_target and not con.execute("SELECT 1 FROM settings WHERE key = 'food_target'").fetchone():
+        now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        con.execute("INSERT INTO settings (key, value_json, origin, updated_at) VALUES ('food_target', ?, 'app', ?)", (old_target, now))
     if get_meta(con, 'stats_version') is None:
         with con:
             build_stats(con)

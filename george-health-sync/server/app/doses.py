@@ -3,7 +3,7 @@ the Health Sync app's dose log. Each dose is kept whole (drug, amount, injection
 phone (DELETE /api/v1/doses/{id}) marks it deleted here, and the row is kept.
 """
 import json
-from . import timeutil as T
+from . import db, timeutil as T
 from .config import HOME_TZ
 from .ingest import Reject
 
@@ -11,7 +11,7 @@ SITES = {'abdomen-left', 'abdomen-right', 'thigh-left', 'thigh-right', 'arm-left
 TEXT = ['drug', 'site', 'notes']
 KNOWN = {'id', 'taken_at', 'time_zone', 'dose_mg'} | set(TEXT)
 COLS = ['id', 'taken_at', 'time_zone', 'drug', 'dose_mg', 'site', 'notes', 'extra_json']
-FIELDS = ['id', 'taken_at', 'local', 'time_zone', 'drug', 'dose_mg', 'site', 'notes', 'extra', 'received_at']
+FIELDS = ['id', 'taken_at', 'local', 'time_zone', 'drug', 'dose_mg', 'site', 'notes', 'extra', 'received_at', 'origin', 'updated_at']
 
 
 def _row(d):
@@ -44,27 +44,33 @@ def _row(d):
     return row
 
 
-def store(con, items):
+def store(con, items, origin='app'):
     """Insert new doses; an id already stored counts as a duplicate. Returns {accepted, duplicates, rejected}."""
     accepted = duplicates = 0
     rejected, now = [], T.now()
-    sql = f'INSERT OR IGNORE INTO doses ({",".join(COLS)}, received_at) VALUES ({",".join("?" * (len(COLS) + 1))})'
+    sql = f'INSERT OR IGNORE INTO doses ({",".join(COLS)}, received_at, origin, updated_at) VALUES ({",".join("?" * (len(COLS) + 3))})'
     for d in items:
         try:
             row = _row(d)
         except Reject as e:
             rejected.append({'id': d.get('id') if isinstance(d, dict) and isinstance(d.get('id'), str) else None, 'reason': str(e)})
             continue
-        if con.execute(sql, [row[c] for c in COLS] + [now]).rowcount:
+        if con.execute(sql, [row[c] for c in COLS] + [now, origin, now]).rowcount:
             accepted += 1
+            db.record_change(con, 'dose', row['id'], 'upsert', origin)
         else:
             duplicates += 1
     return dict(accepted=accepted, duplicates=duplicates, rejected=rejected)
 
 
-def delete(con, did):
+def delete(con, did, origin='app'):
     """Mark a dose deleted. True if it was there and not already deleted."""
-    return con.execute('UPDATE doses SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL', (T.now(), did)).rowcount > 0
+    now = T.now()
+    n = con.execute('UPDATE doses SET deleted_at = ?, updated_at = ?, origin = ? WHERE id = ? AND deleted_at IS NULL',
+                    (now, now, origin, did)).rowcount
+    if n:
+        db.record_change(con, 'dose', did, 'delete', origin)
+    return n > 0
 
 
 def as_dict(r):

@@ -9,13 +9,13 @@ writes do (db.reader() is per thread, db.writer() is used under db.write_lock). 
 calling one again with the same entry_id stores nothing new.
 """
 import datetime as dt, hmac, json, logging, uuid
-from typing import List, Optional
+from typing import Any, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
 from fastapi.concurrency import run_in_threadpool
 
-from . import __version__, body, dailycache, dayview, db, documents, doses, food, insights, rhythm, timeutil as T, training, weighins, whoop
+from . import __version__, body, changes, dailycache, dayview, db, documents, doses, fasts, food, insights, plans, readings, rhythm, settings, timeutil as T, training, weighins, whoop
 from .config import HOME_TZ
 from .ingest import Reject
 
@@ -39,7 +39,7 @@ TYPE_PREFIXES = ('HKQuantityTypeIdentifier', 'HKCategoryTypeIdentifier', 'HKData
 # Types kept in their own tables (as /export): type -> (table, time column)
 OWN_TABLES = {db.SLEEP_TYPE: ('sleep_segments', 'start_utc'), db.WORKOUT_TYPE: ('workouts', 'start_utc'),
               db.ECG_TYPE: ('ecgs', 'time_utc')}
-DELETABLE = {'food': 'food_log', 'dose': 'doses', 'training': 'training_sessions', 'weigh_in': 'weighins'}
+DELETABLE = changes.KINDS   # kind -> (table, key column, current data)
 
 
 # ---------------------------------------------------------------- helpers (plain Python, also importable on 3.9)
@@ -86,20 +86,26 @@ def _entry_id(kind, given, fields):
     return str(uuid.uuid5(ID_SPACE, kind + json.dumps(fields, sort_keys=True, default=str)))
 
 
+def _live_id(con, table, rid, derived):
+    """An entry deleted earlier stays deleted, so logging it again needs a new id: made here (the same one on a retry)
+    when the id was derived from the entry, else refused."""
+    for _ in range(100):
+        old = con.execute(f'SELECT deleted_at FROM {table} WHERE id = ?', (rid,)).fetchone()
+        if not (old and old[0]):
+            return rid
+        if not derived:
+            raise ValueError(f'entry {rid} was deleted; log it with a new entry_id')
+        rid = str(uuid.uuid5(ID_SPACE, rid + ':again'))
+    raise ValueError('too many deleted copies of this entry; pass a new entry_id')
+
+
 def _write(store, item, table, derived):
-    """Store one item with module.store under the write lock. Returns 'new' or 'already stored'. An entry deleted
-    earlier stays deleted, so logging it again needs a new id: made here when the id was derived, else refused."""
+    """Store one item with module.store(con, items, origin='agent') under the write lock. Returns 'new' or 'already stored'."""
     with db.write_lock:
         con = db.writer()
         with con:
-            for _ in range(100):
-                old = con.execute(f'SELECT deleted_at FROM {table} WHERE id = ?', (item['id'],)).fetchone()
-                if not (old and old[0]):
-                    break
-                if not derived:
-                    raise ValueError(f'entry {item["id"]} was deleted; log it with a new entry_id')
-                item['id'] = str(uuid.uuid5(ID_SPACE, item['id'] + ':again'))   # the same next id on a retry
-            res = store(con, [item])
+            item['id'] = _live_id(con, table, item['id'], derived)
+            res = store(con, [item], origin='agent')
     if res['rejected']:
         raise ValueError(res['rejected'][0]['reason'])
     return 'new' if res['accepted'] else 'already stored'
@@ -231,6 +237,18 @@ def read_documents(kind=None):
                            for d in docs])
 
 
+def read_plans():
+    return dict(plans=[dict(id=p['id'], name=p['name'], days=len(p['plan'].get('days') or []), updated_at=p['updated_at'])
+                       for p in plans.listing(db.reader())])
+
+
+def read_plan(plan_id):
+    p = plans.one(db.reader(), plan_id)
+    if not p:
+        raise ValueError(f'no plan {plan_id!r}; workout_plans() lists them')
+    return p
+
+
 def read_document(document_id):
     d = documents.one(db.reader(), document_id)
     if not d:
@@ -312,7 +330,7 @@ def write_food_target(kcal=None, protein_g=None, carbs_g=None, fat_g=None, fibre
             body.update({k: v for k, v in given.items() if v is not None})
             body['set_by'] = 'claude'
             try:
-                return dict(result='set', target=food.set_target(con, body))
+                return dict(result='set', target=food.set_target(con, body, origin='agent'))
             except Reject as e:
                 raise ValueError(str(e))
 
@@ -326,7 +344,7 @@ def write_training(name, started, exercises, ended=None, notes=None, session_id=
     with db.write_lock:
         con = db.writer()
         with con:
-            res = training.store(con, [item])
+            res = training.store(con, [item], origin='agent')
     if res['rejected']:
         raise ValueError(res['rejected'][0]['reason'])
     row = db.reader().execute('SELECT * FROM training_sessions WHERE id = ?', (item['id'],)).fetchone()
@@ -334,14 +352,14 @@ def write_training(name, started, exercises, ended=None, notes=None, session_id=
 
 
 def write_delete(kind, entry_id):
-    table = DELETABLE.get(kind)
-    if not table:
+    if kind not in DELETABLE:
         raise ValueError('kind must be ' + ', '.join(DELETABLE))
+    table, key, _ = DELETABLE[kind]
     with db.write_lock:
         con = db.writer()
         with con:
-            n = con.execute(f'UPDATE {table} SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL', (T.now(), entry_id)).rowcount
-            there = con.execute(f'SELECT 1 FROM {table} WHERE id = ?', (entry_id,)).fetchone()
+            n = changes.soft_delete(con, kind, entry_id, 'agent')
+            there = con.execute(f'SELECT 1 FROM {table} WHERE {key} = ?', (entry_id,)).fetchone()
     if n:
         return dict(result='deleted', kind=kind, id=entry_id)
     return dict(result='already deleted' if there else 'not found', kind=kind, id=entry_id)
@@ -361,18 +379,182 @@ def write_document(document_id, title, kind=None, issued_on=None, provider=None,
         w = db.writer()
         with w:
             try:
-                documents.put(w, document_id, body)
+                documents.put(w, document_id, body, origin='agent')
             except documents.Bad as e:
                 raise ValueError(str(e))
     return dict(result='replaced' if old else 'new', document=_clean(documents.one(db.reader(), document_id)))
+
+
+def _edit(table, module, kind, rid, fields):
+    """Change some fields of one food entry, dose or weigh-in in place (same id), checked as a new one would be."""
+    with db.write_lock:
+        con = db.writer()
+        with con:
+            r = con.execute(f'SELECT * FROM {table} WHERE id = ? AND deleted_at IS NULL', (rid,)).fetchone()
+            if not r:
+                raise ValueError(f'no {kind} {rid!r} (or it was deleted); the read tools show the ids')
+            item = {}
+            for c in module.COLS:
+                if c == 'extra_json':
+                    item.update(json.loads(r[c]) if r[c] else {})
+                elif c.endswith('_json'):
+                    item[c[:-5]] = json.loads(r[c]) if r[c] else None
+                else:
+                    item[c] = r[c]
+            item.update({k: v for k, v in fields.items() if v is not None})
+            try:
+                row = module._row(item)
+            except Reject as e:
+                raise ValueError(str(e))
+            cols = [c for c in module.COLS if c != 'id']
+            con.execute(f'UPDATE {table} SET {", ".join(c + " = ?" for c in cols)}, updated_at = ?, origin = ? WHERE id = ?',
+                        [row[c] for c in cols] + [T.now(), 'agent', rid])
+            db.record_change(con, kind, rid, 'upsert', 'agent')
+    return _clean(module.as_dict(db.reader().execute(f'SELECT * FROM {table} WHERE id = ?', (rid,)).fetchone()))
+
+
+def edit_food(entry_id, **fields):
+    if fields.get('eaten_at'):
+        fields['logged_at'] = _when(fields.pop('eaten_at'), 'eaten_at')
+    fields.pop('eaten_at', None)
+    return dict(result='updated', entry=_edit('food_log', food, 'food', entry_id, fields))
+
+
+def edit_dose(dose_id, **fields):
+    if fields.get('taken_at'):
+        fields['taken_at'] = _when(fields['taken_at'], 'taken_at')
+    return dict(result='updated', dose=_edit('doses', doses, 'dose', dose_id, fields))
+
+
+def edit_weigh_in(weigh_in_id, **fields):
+    if fields.get('measured_at'):
+        fields['measured_at'] = _when(fields['measured_at'], 'measured_at')
+    if fields.get('weight_kg') is not None and not 20 <= fields['weight_kg'] <= 400:
+        raise ValueError('weight_kg must be between 20 and 400')
+    return dict(result='updated', weigh_in=_edit('weighins', weighins, 'weigh_in', weigh_in_id, fields))
+
+
+def edit_training(session_id, name=None, started=None, ended=None, notes=None, exercises=None):
+    con = db.reader()
+    r = con.execute('SELECT * FROM training_sessions WHERE id = ? AND deleted_at IS NULL', (session_id,)).fetchone()
+    if not r:
+        raise ValueError(f'no training session {session_id!r} (or it was deleted); training_sessions shows the ids')
+    cur = training.as_dict(con, r)
+    item = {k: cur[k] for k in ('id', 'started', 'ended', 'time_zone', 'name', 'plan_day', 'hk_workout_uuid', 'notes', 'exercises')}
+    item.update(cur.get('extra') or {})
+    if name is not None: item['name'] = name
+    if notes is not None: item['notes'] = notes
+    if started: item['started'] = _when(started, 'started')
+    if ended: item['ended'] = _when(ended, 'ended')
+    if exercises is not None:
+        item['exercises'] = [dict(e if isinstance(e, dict) else e.model_dump(), order=i) for i, e in enumerate(exercises)]
+    with db.write_lock:
+        w = db.writer()
+        with w:
+            res = training.store(w, [item], origin='agent')
+    if res['rejected']:
+        raise ValueError(res['rejected'][0]['reason'])
+    r = db.reader().execute('SELECT * FROM training_sessions WHERE id = ?', (session_id,)).fetchone()
+    return dict(result='updated', session=_clean(training.as_dict(db.reader(), r)))
+
+
+class PlanExercise(BaseModel):
+    name: str
+    sets: Optional[int] = Field(None, ge=0)
+    reps: Optional[Union[int, str]] = Field(None, description='A number or a range like "8-10"')
+
+
+class PlanDay(BaseModel):
+    name: str
+    exercises: List[PlanExercise] = []
+    cardio: Optional[str] = None
+
+
+def _put_doc(docs, doc_id, body):
+    with db.write_lock:
+        con = db.writer()
+        with con:
+            try:
+                res = docs.put(con, doc_id, body, origin='agent')
+            except plans.Bad as e:
+                raise ValueError(str(e))
+    return dict(result='new' if res['created'] else 'replaced', **{docs.out_key: docs.one(db.reader(), doc_id)})
+
+
+def write_plan(name, days, notes=None, plan_id='current'):
+    body = dict(name=name, days=[d if isinstance(d, dict) else d.model_dump() for d in days], notes=notes)
+    return _put_doc(plans.PLANS, plan_id, body)
+
+
+def write_routine(routine_id, name, routine):
+    return _put_doc(plans.ROUTINES, routine_id, dict(routine or {}, name=name))
+
+
+def write_fast(started_at, ended_at=None, goal_hours=None, notes=None, fast_id=None):
+    body = dict(started_at=_when(started_at, 'started_at'), ended_at=_when(ended_at, 'ended_at') if ended_at else None,
+                goal_hours=goal_hours, notes=notes, time_zone=HOME_TZ)
+    fid = fast_id or str(uuid.uuid5(ID_SPACE, 'fast' + body['started_at']))   # the same fast when it's ended later
+    with db.write_lock:
+        con = db.writer()
+        with con:
+            try:
+                res = fasts.put(con, fid, body, origin='agent')
+            except Reject as e:
+                raise ValueError(str(e))
+    return dict(result='new' if res['created'] else 'replaced', fast=fasts.one(db.reader(), fid))
+
+
+def write_setting(key, value):
+    with db.write_lock:
+        con = db.writer()
+        with con:
+            try:
+                if key == 'food_target':
+                    food.set_target(con, value, origin='agent')
+                else:
+                    settings.put(con, key, value, origin='agent')
+            except (Reject, settings.Bad) as e:
+                raise ValueError(str(e))
+    return dict(result='set', setting=settings.one(db.reader(), key))
+
+
+def write_bp(systolic, diastolic, pulse=None, measured_at=None, notes=None, entry_id=None):
+    when = _when(measured_at, 'measured_at')
+    rid = _entry_id('bp', entry_id, dict(at=when, s=systolic, d=diastolic, p=pulse))
+    with db.write_lock:
+        con = db.writer()
+        with con:
+            rid = _live_id(con, 'bp_readings', rid, not entry_id)
+            try:
+                result = readings.add_bp(con, rid, when, systolic, diastolic, pulse, notes)
+            except Reject as e:
+                raise ValueError(str(e))
+    return dict(result=result, reading=readings.one(db.reader(), 'bp_readings', rid))
+
+
+def write_glucose(value, unit='mmol/L', context=None, measured_at=None, notes=None, entry_id=None):
+    if unit not in ('mmol/L', 'mg/dL'):
+        raise ValueError('unit must be mmol/L or mg/dL')
+    mmol = value / 18.0 if unit == 'mg/dL' else value
+    when = _when(measured_at, 'measured_at')
+    rid = _entry_id('glucose', entry_id, dict(at=when, v=round(mmol, 2), c=context))
+    with db.write_lock:
+        con = db.writer()
+        with con:
+            rid = _live_id(con, 'glucose_readings', rid, not entry_id)
+            try:
+                result = readings.add_glucose(con, rid, when, mmol, context, notes)
+            except Reject as e:
+                raise ValueError(str(e))
+    return dict(result=result, reading=readings.one(db.reader(), 'glucose_readings', rid))
 
 
 # ---------------------------------------------------------------- the MCP server
 INSTRUCTIONS = """George's own health data from his Health Sync server: Apple Health, Apple Watch, his smart scale,
 WHOOP, food log, medication doses and strength training. Dates are local dates (Europe/London) written YYYY-MM-DD.
 Ranges default to the last couple of weeks and return at most 400 days. Figures are measurements, not scores.
-The read tools change nothing. log_food, log_weight, log_dose, log_training_session, set_food_target, save_document and
-delete_entry write to the database: confirm with George before calling them."""
+The read tools change nothing. Every tool whose description starts with WRITES changes the database, and the app
+picks the change up the next time it syncs: confirm with George before calling one."""
 
 
 def build(status_fn, profile_fn):
@@ -528,6 +710,18 @@ def build(status_fn, profile_fn):
         id, kind, title, date, provider, notes, whether it has a structured summary. Use document(id) for one in full."""
         return await run_in_threadpool(read_documents, kind)
 
+    @mcp.tool(annotations=ToolAnnotations(title='Workout plans', **READ))
+    async def workout_plans() -> dict:
+        """His strength-training plans from the app: id, name, how many days, when last changed. The plan in use has
+        id "current". Use workout_plan(id) for the days and exercises."""
+        return await run_in_threadpool(read_plans)
+
+    @mcp.tool(annotations=ToolAnnotations(title='One workout plan', **READ))
+    async def workout_plan(plan_id: str = 'current') -> dict:
+        """One workout plan in full, as the app sent it (default the plan in use): each day with its exercises (sets
+        and reps) and any cardio, plus notes. training_sessions shows what was actually lifted."""
+        return await run_in_threadpool(read_plan, plan_id)
+
     @mcp.tool(annotations=ToolAnnotations(title='One document', **READ))
     async def document(document_id: str) -> dict:
         """One stored document in full, with its structured summary (e.g. each gene and what it means for which
@@ -560,9 +754,11 @@ def build(status_fn, profile_fn):
 
     @mcp.tool(annotations=ToolAnnotations(title='Delete an entry', **DELETE))
     async def delete_entry(kind: str, entry_id: str) -> dict:
-        """WRITES to the database: deletes one entry. kind is food, dose, training or weigh_in; entry_id is the id the
-        read tools show. The row is kept, marked deleted, so it disappears from every read. Deleting food or a weigh-in
-        the phone logged doesn't remove it from Apple Health, so daily totals still count it. Always confirm the exact
+        """WRITES to the database: deletes one entry. kind is food, dose, training, weigh_in, document, plan,
+        routine, fast, setting (entry_id = its key), bp or glucose;
+        entry_id is the id the read tools show. The row is kept, marked deleted, so it disappears from every read.
+        Deleting food or a weigh-in the phone logged doesn't remove it from Apple Health, so daily totals still count
+        it. The app sends its plan again when it changes, which brings a deleted plan back. Always confirm the exact
         entry with George first."""
         return await run_in_threadpool(write_delete, kind, entry_id)
 
@@ -607,4 +803,104 @@ def mount(app, token_fn, status_fn, profile_fn):
     from starlette.routing import Route
     mcp = build(status_fn, profile_fn)
     app.router.routes.append(Route('/mcp', endpoint=_Guard(mcp.streamable_http_app(), token_fn)))
+    # ------------------------------------------------ changes the app picks up (docs/sync-api.md)
+    @mcp.tool(annotations=ToolAnnotations(title='Edit a food entry', **WRITE))
+    async def update_food(entry_id: str, name: Optional[str] = None, kcal: Optional[float] = None, meal: Optional[str] = None,
+                          protein_g: Optional[float] = None, carbs_g: Optional[float] = None, fat_g: Optional[float] = None,
+                          fibre_g: Optional[float] = None, sugar_g: Optional[float] = None, sat_fat_g: Optional[float] = None,
+                          salt_g: Optional[float] = None, serving_g: Optional[float] = None, brand: Optional[str] = None,
+                          eaten_at: Optional[str] = None) -> dict:
+        """WRITES to the database: changes the given fields of one food entry (entry_id from food_log or food_entries);
+        the rest stay. The app updates the entry, and its Apple Health record, when it syncs. Confirm with George first."""
+        return await run_in_threadpool(lambda: edit_food(entry_id, name=name, kcal=kcal, meal=meal, protein_g=protein_g,
+                                                         carbs_g=carbs_g, fat_g=fat_g, fibre_g=fibre_g, sugar_g=sugar_g,
+                                                         sat_fat_g=sat_fat_g, salt_g=salt_g, serving_g=serving_g, brand=brand,
+                                                         eaten_at=eaten_at))
+
+    @mcp.tool(annotations=ToolAnnotations(title='Edit a dose', **WRITE))
+    async def update_dose(dose_id: str, drug: Optional[str] = None, dose_mg: Optional[float] = None, site: Optional[str] = None,
+                          notes: Optional[str] = None, taken_at: Optional[str] = None) -> dict:
+        """WRITES to the database: changes the given fields of one dose (dose_id from doses); the rest stay.
+        Confirm with George first."""
+        return await run_in_threadpool(lambda: edit_dose(dose_id, drug=drug, dose_mg=dose_mg, site=site, notes=notes, taken_at=taken_at))
+
+    @mcp.tool(annotations=ToolAnnotations(title='Edit a weigh-in', **WRITE))
+    async def update_weigh_in(weigh_in_id: str, weight_kg: Optional[float] = None, body_fat_pct: Optional[float] = None,
+                              measured_at: Optional[str] = None) -> dict:
+        """WRITES to the database: changes one weigh-in's weight, body fat % or time (weigh_in_id from the weigh-ins
+        list's id, which scale weigh-ins have). Confirm with George first."""
+        return await run_in_threadpool(lambda: edit_weigh_in(weigh_in_id, weight_kg=weight_kg, body_fat_pct=body_fat_pct,
+                                                             measured_at=measured_at))
+
+    @mcp.tool(annotations=ToolAnnotations(title='Edit a training session', **WRITE))
+    async def update_training_session(session_id: str, name: Optional[str] = None, started: Optional[str] = None,
+                                      ended: Optional[str] = None, notes: Optional[str] = None,
+                                      exercises: Optional[List[TrainingExercise]] = None) -> dict:
+        """WRITES to the database: changes one strength session (session_id from training_sessions). Fields not given
+        stay; exercises, if given, replaces every exercise and set. Confirm with George first."""
+        return await run_in_threadpool(edit_training, session_id, name, started, ended, notes, exercises)
+
+    @mcp.tool(annotations=ToolAnnotations(title='Save a workout plan', **WRITE))
+    async def put_plan(name: str, days: List[PlanDay], notes: Optional[str] = None, plan_id: str = 'current') -> dict:
+        """WRITES to the database: saves a workout plan, replacing the one with that id. plan_id "current" (the
+        default) is the plan the app trains from. Each day has a name, exercises (name, sets, reps such as 10 or
+        "8-10") and optional cardio. Read workout_plan first and keep what George didn't ask to change. Confirm with
+        George first."""
+        return await run_in_threadpool(write_plan, name, days, notes, plan_id)
+
+    @mcp.tool(annotations=ToolAnnotations(title='Saved routines', **READ))
+    async def routines() -> dict:
+        """His saved workout routines from the app, newest change first, each as the app keeps it."""
+        return await run_in_threadpool(lambda: dict(routines=plans.ROUTINES.listing(db.reader())))
+
+    @mcp.tool(annotations=ToolAnnotations(title='Save a routine', **WRITE))
+    async def put_routine(routine_id: str, name: str, routine: dict) -> dict:
+        """WRITES to the database: saves a routine, replacing the one with that id. routine is the routine's JSON in
+        the shape routines() shows (keep that shape). Confirm with George first."""
+        return await run_in_threadpool(write_routine, routine_id, name, routine)
+
+    @mcp.tool(name='fasts', annotations=ToolAnnotations(title='Fasts', **READ))
+    async def fasts_list(date_from: Optional[str] = None, date_to: Optional[str] = None) -> dict:
+        """Fasts started in a range of UTC days (default the last 30), newest first: start, end (empty while running),
+        hours, goal."""
+        f, t = await run_in_threadpool(_range, date_from, date_to, 30)
+        return await run_in_threadpool(lambda: dict(fasts=[_clean(x) for x in fasts.rows(db.reader(), f, t)]))
+
+    @mcp.tool(annotations=ToolAnnotations(title='Save a fast', **WRITE))
+    async def save_fast(started_at: str, ended_at: Optional[str] = None, goal_hours: Optional[float] = None,
+                        notes: Optional[str] = None, fast_id: Optional[str] = None) -> dict:
+        """WRITES to the database: starts, logs or ends a fast. Without fast_id, the same started_at is the same fast,
+        so calling again with ended_at ends it. To end one the app started, pass its fast_id from fasts.
+        Confirm with George first."""
+        return await run_in_threadpool(write_fast, started_at, ended_at, goal_hours, notes, fast_id)
+
+    @mcp.tool(name='settings', annotations=ToolAnnotations(title='Settings and goals', **READ))
+    async def settings_list() -> dict:
+        """The app's settings and goals: food_target (calories and macros), dose_plan (drug, mg, weekday, time,
+        reminder), fasting_goal (hours), training (days a week, session length) and any others stored."""
+        return await run_in_threadpool(lambda: dict(settings=settings.listing(db.reader())))
+
+    @mcp.tool(annotations=ToolAnnotations(title='Change a setting', **WRITE))
+    async def set_setting(key: str, value: Any) -> dict:
+        """WRITES to the database: replaces one setting's value. Read settings first and keep its shape, e.g.
+        dose_plan {"drug": "Tirzepatide", "mg": 2.5, "weekday": 1, "minutes": 540, "remind": true} (weekday 1 = Sunday,
+        minutes after midnight) or fasting_goal {"hours": 16}. Confirm with George first."""
+        return await run_in_threadpool(write_setting, key, value)
+
+    @mcp.tool(annotations=ToolAnnotations(title='Log blood pressure', **WRITE))
+    async def log_bp(systolic: int, diastolic: int, pulse: Optional[int] = None, measured_at: Optional[str] = None,
+                     notes: Optional[str] = None, entry_id: Optional[str] = None) -> dict:
+        """WRITES to the database: logs one blood pressure reading (mmHg). The app writes it into Apple Health when it
+        syncs. measured_at is an ISO time, default now; the same entry_id again stores nothing new. Confirm with George
+        first."""
+        return await run_in_threadpool(write_bp, systolic, diastolic, pulse, measured_at, notes, entry_id)
+
+    @mcp.tool(annotations=ToolAnnotations(title='Log glucose', **WRITE))
+    async def log_glucose(value: float, unit: str = 'mmol/L', context: Optional[str] = None, measured_at: Optional[str] = None,
+                          notes: Optional[str] = None, entry_id: Optional[str] = None) -> dict:
+        """WRITES to the database: logs one blood glucose reading in mmol/L or mg/dL. context is fasting, before_meal,
+        after_meal, bedtime or random. The app writes it into Apple Health when it syncs. The same entry_id again stores
+        nothing new. Confirm with George first."""
+        return await run_in_threadpool(write_glucose, value, unit, context, measured_at, notes, entry_id)
+
     return mcp
