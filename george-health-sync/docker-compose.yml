@@ -29,8 +29,8 @@ services:
       HEALTHSYNC_SETUP_PAGE: "1"
       HEALTHSYNC_HOME_TZ: Europe/London
       HEALTHSYNC_PUBLIC_URL: http://umbrel.local:8787
-      HEALTHSYNC_CODE_URL: https://codeload.github.com/GCarterH/umbrel-apps/tar.gz/7fc7473012a55a3134412adea4cc4681b2582026
-      HEALTHSYNC_CODE_SHA256: 7693302eb242096af2838faa72e55c41562d7fe1983da520d488a2c65a4af817
+      HEALTHSYNC_CODE_URL: https://codeload.github.com/GCarterH/umbrel-apps/tar.gz/b10fd1a0b2a6477f7cd746ced59f83cb732ac2fd
+      HEALTHSYNC_CODE_SHA256: 5800fb955b1a82dc774db6ce5716fa8cd887f258f1ecd8e66ecd37d0c6b545ea
     command:
       - python
       - -c
