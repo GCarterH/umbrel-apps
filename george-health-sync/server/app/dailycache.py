@@ -12,7 +12,7 @@ import datetime as dt, json, logging, threading, time
 from . import daily as D, db
 
 log = logging.getLogger('healthsync')
-VERSION = '2'   # 2: food columns (0.2.7)
+VERSION = '3'   # 2: food columns (0.2.7); 3: the app's food wins again under its name Twelve (0.3.8)
 CHUNK_DAYS = 31
 _wake = threading.Event()
 

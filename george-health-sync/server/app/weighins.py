@@ -10,7 +10,7 @@ from .ingest import Reject
 REAL = ['weight_kg', 'bmi', 'body_fat_pct', 'lean_mass_kg', 'muscle_mass_kg', 'body_water_pct', 'bone_mass_kg', 'visceral_fat', 'protein_pct']
 INT = ['impedance_ohms', 'bmr_kcal']
 TEXT = ['scale_model', 'formula', 'source', 'app_version']
-KNOWN = {'id', 'measured_at', 'time_zone', 'profile'} | set(REAL) | set(INT) | set(TEXT)
+KNOWN = {'id', 'measured_at', 'time_zone', 'profile', 'origin', 'updated_at'} | set(REAL) | set(INT) | set(TEXT)
 COLS = ['id', 'measured_at', 'time_zone'] + REAL + INT + ['profile_json'] + TEXT + ['extra_json']
 FIELDS = ['id', 'measured_at', 'local', 'time_zone'] + REAL + INT + ['profile'] + TEXT + ['extra', 'received_at', 'origin', 'updated_at']
 
@@ -64,12 +64,13 @@ def store(con, items, origin='app'):
     for w in items:
         try:
             row = _row(w)
+            o = db.item_origin(w, origin)
         except Reject as e:
             rejected.append({'id': w.get('id') if isinstance(w, dict) and isinstance(w.get('id'), str) else None, 'reason': str(e)})
             continue
-        if con.execute(sql, [row[c] for c in COLS] + [now, origin, now]).rowcount:
+        if con.execute(sql, [row[c] for c in COLS] + [now, o, now]).rowcount:
             accepted += 1
-            db.record_change(con, 'weigh_in', row['id'], 'upsert', origin)
+            db.record_change(con, 'weigh_in', row['id'], 'upsert', o)
         else:
             duplicates += 1
     return dict(accepted=accepted, duplicates=duplicates, rejected=rejected)

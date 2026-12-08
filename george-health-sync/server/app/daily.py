@@ -10,7 +10,7 @@ Rules, matching the spreadsheet:
 - Sleep is listed on the morning you woke up. Only nights with at least 3 hours asleep count; if several apps
   tracked the same night, the session that started latest is used (as the spreadsheet does).
 - Food (Calories in, Protein/Carbs/Fat/Fibre g) is the day's Dietary samples added up. Where several apps logged
-  the same meal, the Health Sync app's food log wins; another app's entries count only when they're more than 30
+  the same meal, the Health Sync app's food log (shown in Health as Twelve) wins; another app's entries count only when they're more than 30
   minutes from any of its entries.
 - Records loaded from the old Health Export Kit files (uuid starting 'hek:') are only used for a day (or night,
   or workout) the phone hasn't sent its own data for.
@@ -74,7 +74,7 @@ def priority(source, device):
 def food_rank(source, device):
     """Lower wins when food apps overlap: the Health Sync app's own food log first."""
     s = (source or '').lower().replace(' ', '')
-    return 0 if 'healthsync' in s else 1
+    return 0 if 'healthsync' in s or s == 'twelve' else 1   # the app shows in Health as Twelve since Dec 2026
 
 
 def wtype(t):

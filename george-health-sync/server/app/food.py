@@ -13,7 +13,7 @@ MEALS = {'breakfast', 'lunch', 'dinner', 'snack'}
 SOURCES = {'openfoodfacts', 'cofid', 'photo', 'label', 'quick', 'recipe'}   # recipe (0.3.2): one portion of a recipe; recipe_id and portions go in extra
 REAL = ['serving_g', 'kcal', 'protein_g', 'carbs_g', 'fat_g', 'sat_fat_g', 'sugar_g', 'fibre_g', 'salt_g']
 TEXT = ['meal', 'name', 'brand', 'barcode', 'source']
-KNOWN = {'id', 'logged_at', 'time_zone'} | set(REAL) | set(TEXT)
+KNOWN = {'id', 'logged_at', 'time_zone', 'origin', 'updated_at'} | set(REAL) | set(TEXT)
 COLS = ['id', 'logged_at', 'time_zone'] + TEXT + REAL + ['extra_json']
 FIELDS = ['id', 'logged_at', 'local', 'time_zone'] + TEXT + REAL + ['extra', 'received_at', 'origin', 'updated_at']
 
@@ -69,21 +69,33 @@ def store(con, items, origin='app'):
     for f in items:
         try:
             row = _row(f)
+            o = db.item_origin(f, origin)
         except Reject as e:
             rejected.append({'id': f.get('id') if isinstance(f, dict) and isinstance(f.get('id'), str) else None, 'reason': str(e)})
             continue
         gone = con.execute('SELECT deleted_at FROM deletions WHERE uuid = ?', (row['id'],)).fetchone()
-        if con.execute(sql, [row[c] for c in COLS] + [now, gone[0] if gone else None, origin, now]).rowcount:
+        if con.execute(sql, [row[c] for c in COLS] + [now, gone[0] if gone else None, o, now]).rowcount:
             accepted += 1
             if not gone:
-                db.record_change(con, 'food', row['id'], 'upsert', origin)
+                db.record_change(con, 'food', row['id'], 'upsert', o)
         else:
             # Sent again because it was moved to another meal on the phone.
             if con.execute('UPDATE food_log SET meal = ?, updated_at = ?, origin = ? WHERE id = ? AND meal IS NOT ?',
-                           (row['meal'], now, origin, row['id'], row['meal'])).rowcount:
-                db.record_change(con, 'food', row['id'], 'upsert', origin)
+                           (row['meal'], now, o, row['id'], row['meal'])).rowcount:
+                db.record_change(con, 'food', row['id'], 'upsert', o)
             duplicates += 1
     return dict(accepted=accepted, duplicates=duplicates, rejected=rejected)
+
+
+def delete(con, fid, origin='app'):
+    """Mark a food entry deleted (DELETE /api/v1/food/{id}): for an entry whose id isn't a Health sample uuid, such as
+    one Claude logged. True if it was there and not already deleted."""
+    now = T.now()
+    n = con.execute('UPDATE food_log SET deleted_at = ?, updated_at = ?, origin = ? WHERE id = ? AND deleted_at IS NULL',
+                    (now, now, origin, fid)).rowcount
+    if n:
+        db.record_change(con, 'food', fid, 'delete', origin)
+    return n > 0
 
 
 def as_dict(r):

@@ -275,6 +275,22 @@ async def post_food(request: Request):
     return res
 
 
+@app.delete('/api/v1/food/{food_id}')
+async def delete_food(food_id: str, request: Request):
+    """Delete a food entry (the row is kept, marked deleted): for entries whose id isn't a Health sample uuid, such as
+    Claude's, when they're deleted in Apple Health. 404 if there's no such entry, or it's already deleted."""
+    auth(request)
+
+    def work():
+        with db.write_lock:
+            con = db.writer()
+            with con:
+                return food.delete(con, food_id)
+    if not await run_in_threadpool(work):
+        raise HTTPException(404, 'no such food entry')
+    return dict(deleted=food_id)
+
+
 @app.get('/api/v1/food')
 def get_food(request: Request, from_: str = Query(None, alias='from'), to: str = None):
     """Every food log entry, newest first (deleted ones left out). from/to are UTC dates (inclusive), both optional."""

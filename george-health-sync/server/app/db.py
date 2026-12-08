@@ -411,6 +411,13 @@ def bump(con, typ, count=0, deleted=0, newest=None):
                 (typ, count, deleted, newest))
 
 
+def item_origin(item, default='app'):
+    """origin of one POSTed item: its own "origin" when that is app or agent (the app re-sending an entry Claude
+    wrote), else default."""
+    o = item.get('origin') if isinstance(item, dict) else None
+    return o if o in ('app', 'agent') else default
+
+
 def record_change(con, kind, rid, op, origin='app'):
     """Note a change for GET /api/v1/changes (changes.py). Call it inside the write's transaction."""
     con.execute('INSERT INTO changes (kind, id, op, origin, at) VALUES (?,?,?,?,?)',

@@ -9,7 +9,7 @@ from .ingest import Reject
 
 SITES = {'abdomen-left', 'abdomen-right', 'thigh-left', 'thigh-right', 'arm-left', 'arm-right'}
 TEXT = ['drug', 'site', 'notes']
-KNOWN = {'id', 'taken_at', 'time_zone', 'dose_mg'} | set(TEXT)
+KNOWN = {'id', 'taken_at', 'time_zone', 'dose_mg', 'origin', 'updated_at'} | set(TEXT)
 COLS = ['id', 'taken_at', 'time_zone', 'drug', 'dose_mg', 'site', 'notes', 'extra_json']
 FIELDS = ['id', 'taken_at', 'local', 'time_zone', 'drug', 'dose_mg', 'site', 'notes', 'extra', 'received_at', 'origin', 'updated_at']
 
@@ -52,12 +52,13 @@ def store(con, items, origin='app'):
     for d in items:
         try:
             row = _row(d)
+            o = db.item_origin(d, origin)
         except Reject as e:
             rejected.append({'id': d.get('id') if isinstance(d, dict) and isinstance(d.get('id'), str) else None, 'reason': str(e)})
             continue
-        if con.execute(sql, [row[c] for c in COLS] + [now, origin, now]).rowcount:
+        if con.execute(sql, [row[c] for c in COLS] + [now, o, now]).rowcount:
             accepted += 1
-            db.record_change(con, 'dose', row['id'], 'upsert', origin)
+            db.record_change(con, 'dose', row['id'], 'upsert', o)
         else:
             duplicates += 1
     return dict(accepted=accepted, duplicates=duplicates, rejected=rejected)
