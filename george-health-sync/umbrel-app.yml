@@ -2,7 +2,7 @@ manifestVersion: 1
 id: george-health-sync
 category: files
 name: Health Sync
-version: "0.3.7"
+version: "0.3.8"
 tagline: Keep your Apple Health data on your Umbrel
 description: >-
   Receives Apple Health records from the Health Sync iPhone app and stores them in a SQLite
@@ -23,4 +23,4 @@ defaultUsername: ""
 defaultPassword: ""
 submitter: George Hay
 submission: ""
-releaseNotes: "Two-way sync: a changes feed so the app picks up edits made by Claude, plus routines, fasts, settings, blood pressure and glucose readings, scan comparisons, and more Claude tools to edit entries."
+releaseNotes: "Food fixes for two-way sync: the app's own food wins again in daily totals under its new name, entries Claude wrote keep their label when the app sends them back, and a food entry can be deleted directly."
