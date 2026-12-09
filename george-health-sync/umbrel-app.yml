@@ -2,7 +2,7 @@ manifestVersion: 1
 id: george-health-sync
 category: files
 name: Health Sync
-version: "0.3.9"
+version: "0.4.0"
 tagline: Keep your Apple Health data on your Umbrel
 description: >-
   Receives Apple Health records from the Health Sync iPhone app and stores them in a SQLite
@@ -23,4 +23,4 @@ defaultUsername: ""
 defaultPassword: ""
 submitter: George Hay
 submission: ""
-releaseNotes: "Connect your AI: the setup page now makes read-only or read-and-write tokens for Claude and other MCP assistants, with step-by-step setup and a block to hand over. Claude can also move a training day within this week."
+releaseNotes: "Full food sync: recipes, planned portions, saved foods and the food goal, plus sauna and hot baths, periods, experiments and reminders. Your AI gets matching tools, including Same as yesterday and Log my usual."
