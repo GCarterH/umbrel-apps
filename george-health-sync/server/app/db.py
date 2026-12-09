@@ -291,6 +291,66 @@ CREATE TABLE IF NOT EXISTS routines (
     deleted_at TEXT
 );
 
+-- Recipes (library.py), JSON documents as the app sends them.
+CREATE TABLE IF NOT EXISTS recipes (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    recipe_json TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+-- Planned recipe portions (library.py), JSON documents as the app sends them.
+CREATE TABLE IF NOT EXISTS planned_portions (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    portion_json TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+-- Saved foods: favourites and own foods (library.py), JSON documents as the app sends them.
+CREATE TABLE IF NOT EXISTS my_foods (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    food_json TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+-- Sauna and hot-bath soaks (library.py), JSON documents as the app sends them.
+CREATE TABLE IF NOT EXISTS soaks (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    soak_json TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
+-- Periods logged for the app to write to Apple Health (library.py), JSON documents as the app sends them.
+CREATE TABLE IF NOT EXISTS periods (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    period_json TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
 -- Fasts (fasts.py): started, ended (null while running), the goal in hours.
 CREATE TABLE IF NOT EXISTS fasts (
     id TEXT PRIMARY KEY,

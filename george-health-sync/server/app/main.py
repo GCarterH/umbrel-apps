@@ -9,7 +9,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from . import __version__, ai_tokens, body, config, mcp_server, daily as D, dailycache, dayview, db, documents, doses, food, insights, rhythm, training, whoop, idindex, ingest, plans, spool, timeutil as T, weighins
-from . import changes, fasts, readings, scans, settings
+from . import changes, fasts, library, readings, scans, settings
 from .plans import ROUTINES
 
 log = logging.getLogger('healthsync')
@@ -657,6 +657,32 @@ def get_routine(routine_id: str, request: Request):
 @app.delete('/api/v1/routines/{routine_id}')
 async def delete_routine(routine_id: str, request: Request):
     return await _delete(request, ROUTINES.delete, routine_id, 'routine')
+
+
+# The app's food library and small logs (library.py): the same four routes for each, like routines.
+def _library_routes(path, docs, what):
+    async def put_doc(doc_id: str, request: Request):
+        return await _put(request, lambda con, b: docs.put(con, doc_id, b))
+
+    def list_docs(request: Request):
+        auth(request)
+        return {'fields': docs.FIELDS, path.replace('-', '_'): docs.listing(db.reader())}
+
+    def get_doc(doc_id: str, request: Request):
+        auth(request)
+        return _one(docs.one(db.reader(), doc_id), what)
+
+    async def delete_doc(doc_id: str, request: Request):
+        return await _delete(request, docs.delete, doc_id, what)
+    put_doc.__doc__ = f'Store or replace a {what} as the app sends it (docs/sync-api.md). Reply {{id, created}}; 409 if stale.'
+    app.add_api_route(f'/api/v1/{path}/{{doc_id}}', put_doc, methods=['PUT'])
+    app.add_api_route(f'/api/v1/{path}', list_docs, methods=['GET'])
+    app.add_api_route(f'/api/v1/{path}/{{doc_id}}', get_doc, methods=['GET'])
+    app.add_api_route(f'/api/v1/{path}/{{doc_id}}', delete_doc, methods=['DELETE'])
+
+
+for _path, (_docs, _what) in library.ROUTES.items():
+    _library_routes(_path, _docs, _what)
 
 
 @app.put('/api/v1/fasts/{fast_id}')

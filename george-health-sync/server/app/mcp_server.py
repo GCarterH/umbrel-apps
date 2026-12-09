@@ -976,4 +976,6 @@ def mount(app, token_fn, status_fn, profile_fn):
         nothing new. Confirm with George first."""
         return await run_in_threadpool(write_glucose, value, unit, context, measured_at, notes, entry_id)
 
+    from . import mcp_food   # recipes, saved foods, quick logging, food goal, soaks, experiments, periods
+    mcp_food.register(mcp)
     return mcp

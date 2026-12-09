@@ -18,8 +18,9 @@ class Bad(Exception):
 class JsonDocs:
     """A table of JSON documents by id: (id, name, <json_col>, origin, client_updated_at, received_at, updated_at,
     deleted_at)."""
-    def __init__(self, table, json_col, kind, out_key, needs_list=None):
+    def __init__(self, table, json_col, kind, out_key, needs_list=None, check=None):
         self.table, self.json_col, self.kind, self.out_key, self.needs_list = table, json_col, kind, out_key, needs_list
+        self.check = check   # check(body) raises Bad for a body that doesn't fit
         self.FIELDS = ['id', 'name', out_key, 'origin', 'received_at', 'updated_at']
 
     def put(self, con, doc_id, body, origin='app'):
@@ -33,6 +34,8 @@ class JsonDocs:
         name = body.get('name')
         if name is not None and not isinstance(name, str):
             raise Bad('name must be text')
+        if self.check:
+            self.check(body)
         now = T.now()
         if origin == 'agent' or not body.get('updated_at'):
             body = dict(body, updated_at=now)
