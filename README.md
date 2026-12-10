@@ -1,6 +1,6 @@
 # Health Sync server
 
-A small self-hosted server that keeps your Apple Health data at home: steps, heart rate, sleep, workouts, weight, blood pressure, food and more, in one SQLite database on your own machine. It comes with a dashboard that shows trends, a single day in detail, a weekly check-in in plain words, and how your numbers compare with published norms. Nothing is sent to any cloud service.
+A small self-hosted server that keeps your Apple Health data at home: steps, heart rate, sleep, workouts, weight, blood pressure, food and more, in one SQLite database on your own machine. Its web page shows whether your phone is syncing and lets you download everything as CSV files; the data itself is looked at in the iPhone app. Nothing is sent to any cloud service.
 
 It runs as an app on [umbrelOS](https://umbrel.com) (this repo is an Umbrel community app store), or on any machine with Docker.
 
@@ -19,12 +19,12 @@ Facts about it:
 - It's a FastAPI + SQLite server (Python 3.9+, packages: fastapi, uvicorn, segno). It listens on port 8787.
 - All data (health.db and the API token) lives in one data folder. Back that folder up; never delete it to "fix" something.
 - On umbrelOS: add https://github.com/GCarterH/umbrel-apps as a community app store (App Store → ⋯ → Community App Stores),
-  then install "Health Sync". The dashboard opens from the Umbrel home screen, behind the Umbrel login.
+  then install "Health Sync". The page opens from the Umbrel home screen, behind the Umbrel login.
   Uninstalling the app on Umbrel deletes its data, so update it instead of reinstalling.
 - On any other Linux/macOS machine with Docker: clone the repo and use docker-compose.standalone.yml in its root
   (instructions in the README, section "Option B"). Set HEALTHSYNC_HOME_TZ to my time zone and HEALTHSYNC_PUBLIC_URL
   to the address my phone will use. Keep HEALTHSYNC_SETUP_PAGE at "0" unless only I can reach the server
-  (home network or Tailscale) or a login sits in front of it, because the dashboard and setup page have no login of their own.
+  (home network or Tailscale) or a login sits in front of it, because the setup page has no login of their own.
 - The API needs the bearer token from the data folder (file "token", also printed in the container log at start).
 - Don't expose port 8787 to the internet. For access away from home, use Tailscale or a VPN.
 
@@ -42,7 +42,7 @@ Steps I'd like:
 1. In Umbrel, open **App Store → ⋯ (top right) → Community App Stores**.
 2. Paste `https://github.com/GCarterH/umbrel-apps` and add it.
 3. Open **George's apps** and install **Health Sync**.
-4. Open Health Sync from the home screen. The dashboard is behind your Umbrel login. **Connect a phone** (top right) shows the server address and API token as text and as a QR code.
+4. Open Health Sync from the home screen. The page is behind your Umbrel login. It shows the server address and API token as text and as a QR code (after the first sync, under **Connect another phone**).
 
 Updates arrive like any other Umbrel app. The first start after an update can take a minute or two: the server downloads its code, checks it against a fixed checksum, and on big databases loads its record index before accepting writes.
 
@@ -71,7 +71,7 @@ HEALTHSYNC_DATA_DIR=$HOME/health-sync-data HEALTHSYNC_HOME_TZ=Europe/London \
   venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8787
 ```
 
-**Dashboard on a plain server:** the dashboard (`/`) and setup page (`/connect`) are off unless `HEALTHSYNC_SETUP_PAGE=1`. They have no login of their own (on Umbrel, the Umbrel login protects them), and the setup page shows your token. Only turn them on if the server can't be reached by anyone but you (home network, Tailscale), or put a login in front with a reverse proxy.
+**Setup page on a plain server:** the page (`/`) and its CSV download are off unless `HEALTHSYNC_SETUP_PAGE=1`. It has no login of its own (on Umbrel, the Umbrel login protects it), and it shows your token. Only turn them on if the server can't be reached by anyone but you (home network, Tailscale), or put a login in front with a reverse proxy.
 
 ## Settings
 
@@ -80,7 +80,7 @@ HEALTHSYNC_DATA_DIR=$HOME/health-sync-data HEALTHSYNC_HOME_TZ=Europe/London \
 | `HEALTHSYNC_DATA_DIR` | `./data` | Where `health.db` and `token` live |
 | `HEALTHSYNC_HOME_TZ` | `Europe/London` | Your home time zone (IANA name, e.g. `America/New_York`) |
 | `HEALTHSYNC_PUBLIC_URL` | address the page was opened on | The address a phone should use; it goes into the QR code |
-| `HEALTHSYNC_SETUP_PAGE` | `0` | `1` turns on the dashboard and setup page (see above) |
+| `HEALTHSYNC_SETUP_PAGE` | `0` | `1` turns on the setup page (see above) |
 | `HEALTHSYNC_MAX_BODY_MB` | `200` | Largest upload after unzipping |
 
 ## Sending data
@@ -126,11 +126,9 @@ Uploads are written to disk before the reply, so a reply means the data is safe.
 
 How days are counted: each record goes on the day of its own time zone. When the Watch and iPhone both counted steps, the Watch wins and the iPhone only fills the gaps (as the Health app does). Sleep counts on the morning you woke up.
 
-## The dashboard
+## The page
 
-Tabs: **Overview** (your week, what changed, every measure at a glance), **Day** (any single day: every Watch measure with a midnight-to-midnight chart, sleep stages, workouts, food), **Activity**, **Sleep**, **Body**, **Food** and **Compared** (your numbers next to published norms for your age; some of these norms are for men only, and each has its source linked).
-
-The dashboard gives plain numbers and ranges, not scores, and it isn't medical advice.
+One plain page: whether the phone has synced and how long ago, how many records are stored of each kind, the QR code and token for connecting a phone, connecting an AI assistant, and **Download CSV files**: a ZIP with `daily.csv` (one row a day) and one CSV per kind of data, for everything or a date range. There are no charts; you look at your data in the iPhone app.
 
 ## Backups and safety
 

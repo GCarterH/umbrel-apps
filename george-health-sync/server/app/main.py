@@ -43,8 +43,8 @@ def startup():
         segno.make(payload, error='m').terminal(compact=True)
     except Exception:   # some log viewers can't show the block characters
         pass
-    print('Dashboard at /, setup page (token and QR) at /connect' if config.SETUP_PAGE
-          else 'Dashboard and setup page off (set HEALTHSYNC_SETUP_PAGE=1 to turn them on)', flush=True)
+    print('Setup page (token, QR, sync status, CSV export) at /' if config.SETUP_PAGE
+          else 'Setup page off (set HEALTHSYNC_SETUP_PAGE=1 to turn it on)', flush=True)
 
 
 def config_link(url, token):
@@ -901,46 +901,19 @@ def get_export(request: Request, from_: str = Query(None, alias='from'), to: str
 STATIC = os.path.join(os.path.dirname(__file__), 'static')
 
 
-@app.get('/', response_class=HTMLResponse)
-def dashboard_page():
-    """The dashboard (static/dashboard.html). Like the setup page, it relies on the Umbrel login in front of it."""
-    if not config.SETUP_PAGE:
-        return HTMLResponse('<p>Health Sync server {} is running. The dashboard and setup page are turned off.</p>'.format(__version__))
-    return FileResponse(os.path.join(STATIC, 'dashboard.html'), media_type='text/html', headers={'Cache-Control': 'no-cache'})
-
-
-@app.get('/dashboard/data')
-def dashboard_data():
-    """Every saved day from the daily summary, as compact arrays, plus a little status. Saved days only: days still
-    being recalculated are left out rather than worked out on the spot, so the page always loads quickly."""
-    if not config.SETUP_PAGE:
-        raise HTTPException(404)
-    con = db.reader()
-    rows = [json.loads(r[0]) for r in con.execute('SELECT row_json FROM daily_cache ORDER BY date')]
-    s = status_data()
-    return dict(version=__version__, last_upload=s['last_upload'], total_records=s['total_records'],
-                queued_records=s['queued_records'], summary_ready=dailycache.ready(con), days_to_prepare=dailycache.pending(con),
-                home_tz=config.HOME_TZ,
-                columns=D.COLUMNS, rows=[[r.get(c) for c in D.COLUMNS] for r in rows],
-                body_fields=body.FIELDS, body=[[w[f] for f in body.FIELDS] for w in body.readings(con)],
-                food_fields=food.FIELDS, food=[[f[k] for k in food.FIELDS] for f in food.rows(con, newest_first=False)],
-                food_target=food.target(con),
-                about=about_you(con))
-
-
 HEIGHT = 'HKQuantityTypeIdentifierHeight'
 
 
 def about_you(con):
-    """Date of birth and sex from the phone's profile, and height: the one set on the dashboard, else the latest
-    Apple Health height. The dashboard's comparisons with people your age use these."""
+    """Date of birth and sex from the phone's profile, and height: one set earlier (meta height_cm), else the latest
+    Apple Health height. The MCP profile() tool returns these."""
     prof = {r['type'][len(PROFILE):]: r['label'] if r['label'] is not None else r['value'] for r in con.execute(
         'SELECT type, label, value, MAX(received_at) FROM samples WHERE type IN (?, ?) AND deleted_at IS NULL GROUP BY type',
         (PROFILE + 'DateOfBirth', PROFILE + 'BiologicalSex'))}
     out = dict(dob=prof.get('DateOfBirth'), sex=prof.get('BiologicalSex'), height_cm=None, height_from=None, height_date=None)
     set_on_page = db.get_meta(con, 'height_cm')
     if set_on_page:
-        out.update(height_cm=float(set_on_page), height_from='dashboard')
+        out.update(height_cm=float(set_on_page), height_from='set by hand')
     h = con.execute('SELECT value, unit, start_utc FROM samples WHERE type = ? AND deleted_at IS NULL ORDER BY start_utc DESC LIMIT 1',
                     (HEIGHT,)).fetchone()
     if h:
@@ -951,100 +924,234 @@ def about_you(con):
     return out
 
 
-@app.get('/dashboard/day')
-def dashboard_day(date: str):
-    """The dashboard's day view (same as /api/v1/day), behind the Umbrel login."""
-    if not config.SETUP_PAGE:
-        raise HTTPException(404)
-    return dayview.day(db.reader(), _date(date, 'date'))
 
 
-@app.get('/dashboard/checkin')
-def dashboard_checkin(week: str = None):
-    """The dashboard's weekly check-in (same as /api/v1/checkin), behind the Umbrel login."""
-    if not config.SETUP_PAGE:
-        raise HTTPException(404)
-    return insights.checkin(db.reader(), dt.date.fromisoformat(_date(week, 'week')) if week else None)
-
-
-@app.get('/dashboard/baselines')
-def dashboard_baselines():
-    """Your usual range for each daily measure (same as /api/v1/baselines), behind the Umbrel login, so the
-    dashboard can lead with your readings against your normal, as the app's Today does."""
-    if not config.SETUP_PAGE:
-        raise HTTPException(404)
-    return insights.baselines(db.reader())
-
-
-@app.post('/dashboard/height')
-async def set_height(request: Request):
-    """Set the height the dashboard uses ({"height_cm": 186}), or {"height_cm": null} to go back to Apple Health's.
-    Like the dashboard itself, it relies on the Umbrel login in front of it."""
-    if not config.SETUP_PAGE:
-        raise HTTPException(404)
-    try:
-        cm = (await request.json()).get('height_cm')
-    except (ValueError, AttributeError):
-        raise HTTPException(400, 'expected {"height_cm": number or null}')
-    if cm is not None and (not isinstance(cm, (int, float)) or isinstance(cm, bool) or not 100 <= cm <= 250):
-        raise HTTPException(400, 'height_cm must be between 100 and 250, or null')
-
-    def work():
-        with db.write_lock:
-            con = db.writer()
-            with con:
-                if cm is None:
-                    con.execute("DELETE FROM meta WHERE key = 'height_cm'")
-                else:
-                    db.set_meta(con, 'height_cm', round(float(cm), 1))
-    await run_in_threadpool(work)
-    return about_you(db.reader())
-
-
-@app.get('/connect', response_class=HTMLResponse)
-def setup_page(request: Request):
+@app.get('/', response_class=HTMLResponse)
+def home_page(request: Request):
+    """The one page behind the Umbrel login: connect a phone, watch it sync, download everything as CSV, connect an AI.
+    The phone is where the data is looked at, so there are no charts here."""
     if not config.SETUP_PAGE:
         return HTMLResponse('<p>Health Sync server {} is running. The setup page is turned off; the token is in the server log.</p>'.format(__version__))
     url = config.PUBLIC_URL or str(request.base_url).rstrip('/')
     link = config_link(url, STATE['token'])
     qr = segno.make(link, error='m').svg_inline(scale=6, border=2, dark='#000000')
-    s = status_data()
-    newest = html.escape((s['newest'] or 'none yet').replace('T', ' ').replace('Z', ' UTC'))
-    last = html.escape((s['last_upload'] or 'none yet').replace('T', ' ').replace('Z', ' UTC'))
-    # Daylight, as the dashboard: grey page, white cards (radius 24, no border), one blue accent, rounded figures.
+    synced = bool(db.get_meta(db.reader(), 'last_upload'))
+    connect = f"""<div class="box center"><p class="lead">In the app, open <b>Settings</b> and scan this code.</p><div class="qr">{qr}</div></div>
+<div class="box"><div class="row"><div class="label">Server address</div><code>{html.escape(url)}</code></div>
+<div class="row"><div class="label">Token</div><code class="secret" onclick="this.classList.remove('secret')" title="Click to show">{html.escape(STATE['token'])}</code></div>
+<form method="post" action="/setup/rotate" class="row" onsubmit="return confirm('Make a new token? Phones stop syncing until they scan the new code.')">
+<button>Make a new token</button><p class="muted">Phones stop syncing until they scan the new code.</p></form></div>"""
+    if synced:   # once a phone has synced, the code folds away
+        connect = f'<details class="fold"><summary>Connect another phone</summary>{connect}</details>'
+    today = dt.date.today().isoformat()
     return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connect a phone</title><link rel="icon" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png"><style>
-:root{{color-scheme:light;--page:#F2F2F7;--surface:#FFFFFF;--raised:#F2F2F7;--hairline:rgba(0,0,0,.08);--text:#000;--muted:#8A8A8F;--accent:#007AFF;--soft:rgba(0,122,255,.10)}}
-@media (prefers-color-scheme:dark){{:root{{color-scheme:dark;--page:#000;--surface:#1C1C1E;--raised:#2C2C2E;--hairline:rgba(255,255,255,.1);--text:#fff;--muted:#8E8E93;--accent:#0A84FF;--soft:rgba(10,132,255,.18)}}}}
+<title>Health Sync</title><link rel="icon" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png"><style>
+:root{{color-scheme:light;--page:#F2F2F7;--surface:#FFFFFF;--raised:#F2F2F7;--hairline:rgba(0,0,0,.08);--text:#000;--muted:#8A8A8F;--accent:#007AFF;--soft:rgba(0,122,255,.10);--good:#34C759;--wait:#FF9F0A}}
+@media (prefers-color-scheme:dark){{:root{{color-scheme:dark;--page:#000;--surface:#1C1C1E;--raised:#2C2C2E;--hairline:rgba(255,255,255,.1);--text:#fff;--muted:#8E8E93;--accent:#0A84FF;--soft:rgba(10,132,255,.18);--good:#30D158;--wait:#FF9F0A}}}}
 body{{margin:0;background:var(--page);color:var(--text);font:17px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;-webkit-font-smoothing:antialiased}}
 main{{max-width:560px;margin:0 auto;padding:18px 24px 56px}} a{{color:var(--accent);font-weight:600;text-decoration:none}}
-h1{{font-size:30px;font-weight:700;margin:22px 0 6px}} .muted{{color:var(--muted);font-size:13px}}
-.box{{background:var(--surface);border-radius:24px;padding:20px;margin-top:22px}} .qr{{background:#fff;border-radius:16px;padding:10px;display:inline-block}} .qr svg{{display:block;max-width:100%;height:auto}}
-.row{{padding:12px 0;border-top:1px solid var(--hairline)}} .row:first-child{{border-top:0;padding-top:0}} .label{{color:var(--muted);font-size:13px;font-weight:600}}
+h1{{font-size:30px;font-weight:700;margin:22px 0 2px}} h2{{font-size:22px;font-weight:700;margin:40px 0 0}} .muted{{color:var(--muted);font-size:13px;margin:6px 0 0}}
+.box{{background:var(--surface);border-radius:24px;padding:20px;margin-top:14px}} .center{{text-align:center}} .lead{{margin:0 0 14px}}
+.qr{{background:#fff;border-radius:16px;padding:10px;display:inline-block}} .qr svg{{display:block;max-width:100%;height:auto}}
+.row{{padding:12px 0;border-top:1px solid var(--hairline)}} .row:first-child{{border-top:0;padding-top:0}} .row:last-child{{padding-bottom:0}}
+.label{{color:var(--muted);font-size:13px;font-weight:600}} .pair{{display:flex;justify-content:space-between;align-items:baseline;gap:16px}}
 code{{font:15px ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;user-select:all}}
+code.secret{{filter:blur(6px);cursor:pointer;user-select:none}}
 .fig{{font-family:ui-rounded,"SF Pro Rounded",-apple-system,sans-serif;font-variant-numeric:tabular-nums;font-weight:600}}
-button{{font:inherit;font-size:15px;font-weight:600;border:0;border-radius:999px;padding:8px 18px;background:var(--soft);color:var(--accent);cursor:pointer;width:100%}}
+button{{font:inherit;font-size:15px;font-weight:600;border:0;border-radius:999px;padding:10px 18px;background:var(--soft);color:var(--accent);cursor:pointer;width:100%}}
+button.primary{{background:var(--accent);color:#fff}}
+.state{{display:flex;align-items:center;gap:12px}} .dot{{width:12px;height:12px;border-radius:6px;background:var(--wait);flex:none}} .dot.ok{{background:var(--good)}}
+.state b{{font-size:20px}} details summary{{cursor:pointer;color:var(--accent);font-weight:600;font-size:15px;list-style:none}} details summary::-webkit-details-marker{{display:none}}
+details.fold{{margin-top:14px}} details.types{{margin-top:14px}} .types .pair{{padding:8px 0;border-top:1px solid var(--hairline);font-size:15px}}
+.dates{{display:flex;gap:12px;margin-bottom:14px}} .dates label{{flex:1}}
+input[type=date]{{font:inherit;font-size:16px;width:100%;box-sizing:border-box;padding:9px 12px;border-radius:12px;border:0;background:var(--raised);color:var(--text);margin-top:4px}}
 </style></head><body><main>
-<p style="margin:0"><a href="/">&lsaquo; Dashboard</a></p>
-<h1>Connect a phone</h1>
-<div class="muted">Health Sync {__version__}</div>
-<div class="box" style="text-align:center"><p style="margin:0 0 14px">In the Health Sync app, open <b>Settings</b> and scan this code.</p><div class="qr">{qr}</div></div>
-<div class="box"><div class="row"><div class="label">Server address</div><code>{html.escape(url)}</code></div>
-<div class="row"><div class="label">Token</div><code>{html.escape(STATE['token'])}</code></div></div>
-<div class="box"><div class="row"><div class="label">Records stored</div><span class="fig">{s['total_records']:,}</span></div>
-<div class="row"><div class="label">Waiting to be written</div><span class="fig">{s['queued_records']:,}</span></div>
-<div class="row"><div class="label">Newest record</div><span class="fig">{newest}</span></div>
-<div class="row"><div class="label">Last upload</div><span class="fig">{last}</span></div>
-<div class="row"><div class="label">Database</div><span class="fig">{s['database_mb']:,} MB</span></div></div>
-<form method="post" action="/setup/rotate" style="margin-top:22px" onsubmit="return confirm('Make a new token? The phone stops syncing until you scan the new code.')">
-<button>Make a new token</button></form>
-<p class="muted">A new token stops the phone syncing until you scan the new code.</p>
+<h1>Health Sync</h1>
+<div class="muted">Server {__version__}</div>
+<div id="sync">{_sync_html()}</div>
+<h2>Phone</h2>
+{connect}
+<h2>Export</h2>
+<form class="box" method="get" action="/export.zip">
+<div class="dates"><label class="label">From<input type="date" name="from" max="{today}"></label><label class="label">To<input type="date" name="to" max="{today}"></label></div>
+<button class="primary">Download CSV files</button>
+<p class="muted">A ZIP with one CSV for each kind of data, and daily.csv with one row a day. Leave the dates empty for everything.</p>
+</form>
 {_ai_section(url)}
+<script>
+setInterval(()=>{{if(document.hidden||document.querySelector('#sync details[open]'))return;
+fetch('/home/sync',{{cache:'no-store'}}).then(r=>r.ok?r.text():null).then(t=>{{if(t)document.getElementById('sync').innerHTML=t}}).catch(()=>{{}})}},15000)
+</script>
 </main></body></html>""")
 
 
+def _ago(iso):
+    """'2 min ago', '3 h ago', '4 days ago' from a UTC time; the date past a week."""
+    try:
+        t = dt.datetime.fromisoformat(iso.replace('Z', '+00:00'))
+    except (AttributeError, ValueError):
+        return None
+    s = (dt.datetime.now(dt.timezone.utc) - t).total_seconds()
+    if s < 60:
+        return 'just now'
+    if s < 3600:
+        return f'{int(s // 60)} min ago'
+    if s < 86400:
+        return f'{int(s // 3600)} h ago'
+    if s < 7 * 86400:
+        d = int(s // 86400)
+        return f'{d} day{"s" if d > 1 else ""} ago'
+    return t.date().isoformat()
+
+
+def _type_name(t):
+    """HKQuantityTypeIdentifierStepCount -> Step count."""
+    import re
+    named = {'HKWorkoutTypeIdentifier': 'Workouts', 'HKDataTypeIdentifierElectrocardiogram': 'ECGs', 'HKCategoryTypeIdentifierSleepAnalysis': 'Sleep'}
+    if t in named:
+        return named[t]
+    t = re.sub(r'^HK\w*?TypeIdentifier', '', t) or t
+    words = re.findall(r'[A-Z0-9]+(?![a-z])|[A-Z]?[a-z]+|\d+', t)
+    s = ' '.join(w if w.isupper() and len(w) > 1 else w.lower() for w in words) or t
+    return s[:1].upper() + s[1:]
+
+
+APP_TABLES = [('Weigh-ins', 'weighins'), ('Food entries', 'food_log'), ('Doses', 'doses'), ('Training sessions', 'training_sessions'),
+              ('Blood pressure', 'bp_readings'), ('Glucose', 'glucose_readings'), ('Fasts', 'fasts'), ('WHOOP days', 'whoop_days')]
+
+
+def _sync_html():
+    """The sync box on the home page, also served alone at /home/sync so the page can refresh it."""
+    s = status_data()
+    con = db.reader()
+    last = s['last_upload']
+    if not last:
+        head = '<div class="state"><span class="dot"></span><div><b>Waiting for the phone</b><div class="muted">Scan the code below in the app to start.</div></div></div>'
+    elif s['queued_records']:
+        head = f'<div class="state"><span class="dot"></span><div><b>Saving {s["queued_records"]:,} records</b><div class="muted">Last upload {html.escape(_ago(last) or last)}</div></div></div>'
+    else:
+        head = f'<div class="state"><span class="dot ok"></span><div><b>Synced {html.escape(_ago(last) or last)}</b><div class="muted">Everything received is saved.</div></div></div>'
+    newest = (s['newest'] or '')[:10] or 'none yet'
+    rows = [('Records stored', f'{s["total_records"]:,}'), ('Newest record', newest), ('Database', f'{s["database_mb"]:,} MB')]
+    body = ''.join(f'<div class="row pair"><span class="label">{a}</span><span class="fig">{html.escape(b)}</span></div>' for a, b in rows)
+    kinds = [(_type_name(n), t['count'], (t['newest'] or '')[:10]) for n, t in s['types'].items() if t['count'] and not n.startswith(PROFILE)]
+    for name, table in APP_TABLES:
+        try:
+            n = con.execute(f'SELECT COUNT(*) FROM {table}' + ('' if table == 'whoop_days' else ' WHERE deleted_at IS NULL')).fetchone()[0]
+        except Exception:   # a table without deleted_at
+            n = con.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+        if n:
+            kinds.append((name, n, ''))
+    kinds.sort(key=lambda k: -k[1])
+    if kinds:
+        items = ''.join(f'<div class="pair"><span>{html.escape(a)}</span><span class="fig">{n:,}<span class="muted"> {html.escape(d)}</span></span></div>'
+                        for a, n, d in kinds)
+        body += f'<details class="types"><summary>{len(kinds)} kinds of data</summary>{items}</details>'
+    return f'<div class="box">{head}</div><div class="box">{body}</div>'
+
+
+@app.get('/home/sync', response_class=HTMLResponse)
+def home_sync():
+    if not config.SETUP_PAGE:
+        raise HTTPException(404)
+    return HTMLResponse(_sync_html(), headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/connect', include_in_schema=False)
+def setup_page():
+    return RedirectResponse('/', status_code=301)   # the old setup page is now the home page
+
+
+# ---------------------------------------------------------------- CSV export (behind the Umbrel login, like the page)
+# One CSV per table, in a ZIP streamed as it's written, so millions of records need no memory or temp file.
+# (file, table, time column for from/to); the time column of each table, in UTC except whoop_days (local day).
+CSV_TABLES = [('records.csv', 'samples', 'start_utc'), ('sleep.csv', 'sleep_segments', 'start_utc'),
+              ('workouts.csv', 'workouts', 'start_utc'), ('workout_heart_rate.csv', 'workout_hr', 't_utc'),
+              ('ecgs.csv', 'ecgs', 'time_utc'), ('weigh_ins.csv', 'weighins', 'measured_at'), ('food.csv', 'food_log', 'logged_at'),
+              ('doses.csv', 'doses', 'taken_at'), ('training_sessions.csv', 'training_sessions', 'started'),
+              ('training_sets.csv', 'training_sets', None), ('blood_pressure.csv', 'bp_readings', 'measured_at'),
+              ('glucose.csv', 'glucose_readings', 'measured_at'), ('fasts.csv', 'fasts', 'started_at'), ('whoop.csv', 'whoop_days', 'day')]
+
+
+class _Pipe:
+    """A write-only file for zipfile: collects what it writes until the response takes it."""
+    def __init__(self):
+        self.parts = []
+
+    def write(self, b):
+        self.parts.append(bytes(b))
+        return len(b)
+
+    def flush(self):
+        pass
+
+    def take(self):
+        out, self.parts = b''.join(self.parts), []
+        return out
+
+
+@app.get('/export.zip')
+def export_zip(from_: str = Query(None, alias='from'), to: str = None):
+    """Everything as CSV in a ZIP. from/to are dates (to inclusive), both optional."""
+    if not config.SETUP_PAGE:
+        raise HTTPException(404)
+    lo = _date(from_, 'from') if from_ else None
+    hi = (dt.date.fromisoformat(_date(to, 'to')) + dt.timedelta(days=1)).isoformat() if to else None
+    import csv, io, zipfile
+
+    def gen():
+        con = db.connect()
+        pipe = _Pipe()
+        try:
+            with zipfile.ZipFile(pipe, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+                def table(fname, cols, rows):
+                    info = zipfile.ZipInfo(fname, dt.datetime.now().timetuple()[:6])
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    with z.open(info, 'w', force_zip64=True) as f:
+                        text = io.TextIOWrapper(f, encoding='utf-8', newline='')
+                        w = csv.writer(text)
+                        w.writerow(cols)
+                        for i, r in enumerate(rows):
+                            w.writerow(r)
+                            if i % 5000 == 4999:
+                                text.flush()
+                                yield pipe.take()
+                        text.flush()
+                        text.detach()
+                    yield pipe.take()
+
+                # daily.csv: the saved daily summary, one row a day (local dates)
+                where = ' WHERE 1=1' + (' AND date >= ?' if lo else '') + (' AND date < ?' if hi else '')
+                days = (json.loads(r[0]) for r in con.execute('SELECT row_json FROM daily_cache' + where + ' ORDER BY date',
+                                                              [a for a in (lo, hi) if a]))
+                yield from table('daily.csv', D.COLUMNS, ([d.get(c) for c in D.COLUMNS] for d in days))
+
+                for fname, tbl, col in CSV_TABLES:
+                    cols = [r[1] for r in con.execute(f'PRAGMA table_info({tbl})')]
+                    where, args = [], []
+                    if 'deleted_at' in cols:
+                        where.append('deleted_at IS NULL')
+                    if col:
+                        if lo: where.append(f'{col} >= ?'); args.append(lo)
+                        if hi: where.append(f'{col} < ?'); args.append(hi)
+                    elif tbl == 'training_sets' and (lo or hi):
+                        sub = ' AND '.join(c for c, v in (('started >= ?', lo), ('started < ?', hi)) if v)
+                        where.append(f'session_id IN (SELECT id FROM training_sessions WHERE {sub})'); args += [a for a in (lo, hi) if a]
+                    shown = [c for c in cols if c != 'deleted_at']
+                    sql = f'SELECT {", ".join(shown)} FROM {tbl}' + (' WHERE ' + ' AND '.join(where) if where else '') + \
+                          (f' ORDER BY {col}' if col else '')
+                    if not con.execute(f'SELECT 1 FROM ({sql}) LIMIT 1', args).fetchone():
+                        continue   # no empty files
+                    yield from table(fname, shown, con.execute(sql, args))
+            yield pipe.take()
+        finally:
+            con.close()
+    name = 'health-sync-export' + (f'-from-{lo}' if lo else '') + (f'-to-{to}' if to else '') + f'-{dt.date.today().isoformat()}.zip'
+    return StreamingResponse(gen(), media_type='application/zip', headers={'Content-Disposition': f'attachment; filename="{name}"'})
+
+
 def _ai_section(url):
-    """The "Connect your AI" part of /connect (static/connect-ai.html)."""
+    """The "Connect your AI" part of the home page (static/connect-ai.html)."""
     if MCP is None:
         return '<p class="muted" style="margin-top:40px">Connecting an AI assistant (MCP) needs Python 3.10 or newer on this server.</p>'
     with open(os.path.join(os.path.dirname(__file__), 'static', 'connect-ai.html')) as f:
@@ -1064,11 +1171,11 @@ def setup_rotate():
         raise HTTPException(404)
     STATE['token'] = config.rotate_token()
     log.warning('token rotated from the setup page')
-    return RedirectResponse('/connect', status_code=303)
+    return RedirectResponse('/', status_code=303)
 
 
 # ---------------------------------------------------------------- AI tokens, made on the setup page (ai_tokens.py)
-# Behind the same guard as /connect (on Umbrel, the Umbrel login). JSON bodies only and no cross-site requests, so
+# Behind the same guard as the home page (on Umbrel, the Umbrel login). JSON bodies only and no cross-site requests, so
 # another web page can't make or revoke a token in the background.
 def _setup_only(request: Request, body=True):
     if not config.SETUP_PAGE:
