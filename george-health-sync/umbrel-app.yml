@@ -2,7 +2,7 @@ manifestVersion: 1
 id: george-health-sync
 category: files
 name: Health Sync
-version: "0.4.1"
+version: "0.4.2"
 tagline: Keep your Apple Health data on your Umbrel
 description: >-
   Receives Apple Health records from the Health Sync iPhone app and stores them in a SQLite
@@ -23,4 +23,4 @@ defaultUsername: ""
 defaultPassword: ""
 submitter: George Hay
 submission: ""
-releaseNotes: "A simpler page: sync status, connecting a phone, and a Download CSV files button that exports everything (or a date range) as a ZIP of CSVs. The charts dashboard is gone; your data lives in the app."
+releaseNotes: "Gym machines: your AI can work out which exercise a machine is, from its name or what its plate says, using the same matching as the app, and save a new machine when nothing fits. Saved machines sync to the app."
