@@ -10,6 +10,8 @@ changes feed. Shapes follow the app's own models (camelCase); docs/sync-api.md h
                                                   usage {count, lastGrams, lastUsed}
   soak             /api/v1/soaks/{id}             sauna or hot bath: date, minutes, kind (sauna | hotBath)
   period           /api/v1/periods/{id}           a period day for Apple Health: date (yyyy-MM-dd), flow
+  machine          /api/v1/machines/{id}          a gym machine saved as a custom exercise (id custom-<UUID>): name,
+                                                  muscle, equipment "machine"
 """
 import datetime as dt
 from . import timeutil as T
@@ -131,14 +133,34 @@ def check_period(b):
         raise Bad('flow must be one of ' + ', '.join(FLOWS))
 
 
+MUSCLES = ('chest', 'lats', 'shoulders', 'biceps', 'triceps', 'quadriceps', 'hamstrings', 'glutes', 'calves', 'abdominals')
+
+
+def check_machine(b):
+    _text(b.get('name'), 'name', longest=60)
+    if b.get('muscle') is not None and b['muscle'] not in MUSCLES:
+        raise Bad('muscle must be one of ' + ', '.join(MUSCLES) + ', or null')
+    if b.get('equipment') != 'machine':
+        raise Bad('equipment must be "machine"')
+
+
+class _Machines(JsonDocs):
+    """Machine ids are the app's custom exercise ids, custom-<UUID>."""
+    def put(self, con, doc_id, body, origin='app'):
+        if not (doc_id or '').startswith('custom-'):
+            raise Bad('id must start with custom-')
+        return super().put(con, doc_id, body, origin)
+
+
 RECIPES = JsonDocs('recipes', 'recipe_json', 'recipe', 'recipe', needs_list='ingredients', check=check_recipe)
 PORTIONS = JsonDocs('planned_portions', 'portion_json', 'planned_portion', 'portion', check=check_portion)
 FOODS = JsonDocs('my_foods', 'food_json', 'my_food', 'food', check=check_food)
 SOAKS = JsonDocs('soaks', 'soak_json', 'soak', 'soak', check=check_soak)
 PERIODS = JsonDocs('periods', 'period_json', 'period', 'period', check=check_period)
+MACHINES = _Machines('machines', 'machine_json', 'machine', 'machine', check=check_machine)
 # url path -> (docs, one item's name in messages)
 ROUTES = {'recipes': (RECIPES, 'recipe'), 'planned-portions': (PORTIONS, 'planned portion'), 'my-foods': (FOODS, 'saved food'),
-          'soaks': (SOAKS, 'soak'), 'periods': (PERIODS, 'period')}
+          'soaks': (SOAKS, 'soak'), 'periods': (PERIODS, 'period'), 'machines': (MACHINES, 'machine')}
 
 
 def recipe_numbers(r):

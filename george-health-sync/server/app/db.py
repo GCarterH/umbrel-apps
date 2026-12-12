@@ -339,6 +339,18 @@ CREATE TABLE IF NOT EXISTS soaks (
     deleted_at TEXT
 );
 
+-- Gym machines saved in the app as custom exercises (library.py), JSON documents as the app sends them; ids custom-<UUID>.
+CREATE TABLE IF NOT EXISTS machines (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    machine_json TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    client_updated_at TEXT,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT
+);
+
 -- Periods logged for the app to write to Apple Health (library.py), JSON documents as the app sends them.
 CREATE TABLE IF NOT EXISTS periods (
     id TEXT PRIMARY KEY,

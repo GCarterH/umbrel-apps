@@ -7,7 +7,7 @@ endpoints give it, or a delete (a tombstone, data null) when the item is deleted
 """
 from . import db, documents, doses, fasts, food, readings, settings, timeutil as T, training, weighins
 from .plans import PLANS, ROUTINES
-from .library import FOODS, PERIODS, PORTIONS, RECIPES, SOAKS
+from .library import FOODS, MACHINES, PERIODS, PORTIONS, RECIPES, SOAKS
 
 MAX_LIMIT = 1000
 
@@ -34,6 +34,7 @@ KINDS = {
     'my_food': ('my_foods', 'id', FOODS.one),
     'soak': ('soaks', 'id', SOAKS.one),
     'period': ('periods', 'id', PERIODS.one),
+    'machine': ('machines', 'id', MACHINES.one),
 }
 
 

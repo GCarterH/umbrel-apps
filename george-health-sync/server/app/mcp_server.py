@@ -330,7 +330,7 @@ class TrainingSet(BaseModel):
 
 class TrainingExercise(BaseModel):
     name: str = Field(description='Exercise name, e.g. Barbell Bench Press')
-    exercise_id: Optional[str] = Field(None, description='free-exercise-db id, if known')
+    exercise_id: Optional[str] = Field(None, description='free-exercise-db id, or a saved machine (custom-...) from find_machine / add_machine')
     effort: Optional[str] = Field(None, description='How it felt: easy, right or hard')
     sets: List[TrainingSet]
 
@@ -978,4 +978,6 @@ def mount(app, token_fn, status_fn, profile_fn):
 
     from . import mcp_food   # recipes, saved foods, quick logging, food goal, soaks, experiments, periods
     mcp_food.register(mcp)
+    from . import machines
+    machines.register(mcp)
     return mcp
